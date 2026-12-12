@@ -25,9 +25,11 @@
   紧凑数字与单字符圆弧标志；曲线与圆弧展平误差小于 0.1 像素；畸形数据只会让路径在出错处结束）
   在 24 单位网格上绘制 61 个原创图标（`aui_icon`、`aui_icon_name`），也能绘制任意自定义路径（`aui_svg_path`）。
   同一引擎还绘制 12 种鼠标指针——箭头、文本 I 形、手形、移动、四个方向的缩放、十字准星、禁止、
-  后台忙碌与等待——按窗口缩放倍数为暖纸或墨黑主题光栅化一次，再交给系统作为真正的硬件指针
-  （Win32 alpha 指针、X11 RENDER ARGB 指针、`NSCursor`）。忙碌与等待指针以每帧 50 ms 循环 16 帧，
-  转动时窗口不重绘任何一帧。用 `aui_set_cursor` 选择指针；设置 `aui_app.system_cursors = 1` 则保留系统指针。
+  后台忙碌与等待——深色主体配细白外边，下衬柔和投影（三遍盒式模糊，不用 `libm`），按窗口缩放倍数为暖纸或墨黑主题光栅化，
+  再交给系统作为真正的硬件指针（Win32 alpha 指针、X11 RENDER ARGB 指针、`NSCursor`）。10 种静态指针的轮廓取自
+  mocu-xcursor 指针主题（CC0 1.0，公有领域）。忙碌与等待指针是一条渐隐的陶土色彗尾，
+  共 48 帧，按墙钟锁定每秒 60 帧，转动时窗口不重绘任何一帧；这些帧只在第一次显示时才生成。
+  用 `aui_set_cursor` 选择指针；设置 `aui_app.system_cursors = 1` 则保留系统指针。
 - **整个窗口都由 UI 自绘。** 三端都没有系统菜单，默认也没有系统窗框：弹出菜单、悬停提示、1 像素窗口外边框、
   标题栏及其最小化、最大化、关闭按钮，全部用同样的五种原语绘制。应用标出自己的标题栏
   （`aui_window_drag_rect`），平台壳通过 `aui_window_hit` 查询指针位置，因此拖动窗口、四边四角缩放、
@@ -62,9 +64,9 @@
   带危险项与快捷键提示的右键菜单、拖放文件）、自研字体排版（11–32 px 字号、等宽数字、已找到的字体与图集）、
   图像视口、图标与指针（61 个图标，悬停提示显示各自的名字；12 种指针各占一张卡片，指针移上去即换成该指针）；
   另有主题开关，以及用红框标出重绘区域的开关；顶栏就是窗口的标题栏，带有自绘的最小化、最大化、关闭按钮；
-- `--snapshot 目录`：不开窗口渲染 7 张 PNG（`demo-light.png`、`demo-dark.png`、`demo-type.png`、
-  `demo-image.png`、表格右键菜单 `demo-menu.png`、标题栏按钮悬停提示 `demo-tooltip.png` 和图标与指针页
-  `demo-icons.png`，逻辑 1280 × 800，1.5 倍）；
+- `--snapshot 目录`：不开窗口渲染 8 张 PNG（`demo-light.png`、`demo-dark.png`、`demo-type.png`、
+  `demo-image.png`、表格右键菜单 `demo-menu.png`、标题栏按钮悬停提示 `demo-tooltip.png`，以及两种主题下的图标与指针页
+  `demo-icons.png` 和 `demo-icons-dark.png`，逻辑 1280 × 800，1.5 倍）；
 - `--bench`：1920 × 1080 的 10 万行表格整帧、一次脏矩形刷新、1000 个不同汉字的冷光栅与图集贴图吞吐、
   SIMD 与标量参考实现的逐像素对比；
 - `--selftest`：内置自检；另有 `--font 文件`、`--mono 文件`、`--scale 倍数`、`--tab 序号`、`--dark`、`--frames 帧数`。
@@ -105,4 +107,5 @@ int main(int argc, char **argv) {
 
 ## 许可证
 
-MIT，见 [LICENSE](LICENSE)。
+MIT，见 [LICENSE](LICENSE)。`src/aui_cursor.c` 中 10 种静态指针的轮廓是
+mocu-xcursor 指针主题的路径，以 CC0 1.0 Universal 贡献到公有领域。

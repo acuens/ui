@@ -33,11 +33,14 @@ tools (a process manager, an image viewer, a reader).
   0.1 pixel; malformed data ends the path where it breaks) draws 61 original icons on a
   24-unit grid (`aui_icon`, `aui_icon_name`) and any path of yours (`aui_svg_path`). The
   same engine draws 12 cursors — arrow, I-beam, hand, move, four resize directions,
-  crosshair, not-allowed, progress and wait — rasterized once at the window's scale for the
-  warm paper or ink-black theme and handed to the system as real hardware cursors (Win32
-  alpha cursors, X11 RENDER ARGB cursors, `NSCursor`). Progress and wait turn through 16
-  frames, 50 ms each, without drawing a frame of the window. `aui_set_cursor` picks one;
-  `aui_app.system_cursors = 1` keeps the system's.
+  crosshair, not-allowed, progress and wait — as a dark body inside a thin light rim over a
+  soft shadow (three box blurs, no `libm`), rasterized at the window's scale for the warm
+  paper or ink-black theme and handed to the system as real hardware cursors (Win32 alpha
+  cursors, X11 RENDER ARGB cursors, `NSCursor`). The ten static outlines are those of the
+  mocu-xcursor theme (CC0 1.0, public domain).
+  Progress and wait turn a fading clay comet through 48 frames, 60 a second locked to the
+  clock, without drawing a frame of the window; their frames are made only when first
+  shown. `aui_set_cursor` picks one; `aui_app.system_cursors = 1` keeps the system's.
 - **The whole window is the UI's.** No system menu and, by default, no system frame: popup
   menus, tooltips, the 1-pixel window border, the title bar and its minimize, maximize and
   close buttons are drawn with the same five primitives on every platform. The application marks
@@ -79,10 +82,10 @@ runs under Bash 3.2 (macOS) to 5.x.
   icons, each named in its tooltip; the 12 cursors on cards that put each one under the
   pointer); a theme switch and a switch that frames the redrawn regions in red; the top
   bar is the window's title bar, with the window's own minimize, maximize and close buttons;
-- `--snapshot DIR`: seven PNG files rendered without a window (`demo-light.png`,
+- `--snapshot DIR`: eight PNG files rendered without a window (`demo-light.png`,
   `demo-dark.png`, `demo-type.png`, `demo-image.png`, `demo-menu.png`, the table's
-  context menu, `demo-tooltip.png`, a title bar button's tooltip, and `demo-icons.png`,
-  the icons and cursors tab; 1280 × 800 at 1.5×);
+  context menu, `demo-tooltip.png`, a title bar button's tooltip, and `demo-icons.png` and
+  `demo-icons-dark.png`, the icons and cursors tab in both themes; 1280 × 800 at 1.5×);
 - `--bench`: the 100,000-row table frame at 1920 × 1080, a dirty refresh, 1000 distinct
   Hanzi cold and from the atlas, SIMD against the scalar reference;
 - `--selftest`: built-in checks; also `--font FILE`, `--mono FILE`, `--scale S`,
@@ -126,4 +129,6 @@ Headless: `aui_begin`, your widgets, `aui_end`, then `aui_render` into any `aui_
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE). The ten static cursor outlines in `src/aui_cursor.c` are the
+paths of the mocu-xcursor cursor theme, dedicated to
+the public domain under CC0 1.0 Universal.

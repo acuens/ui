@@ -17,9 +17,10 @@
  *   and arc flags, reflected controls, closing, a dot, a circle's area within 2 %, cubics
  *   flattened within 0.1 pixel, 400 malformed, huge, truncated and very long paths) and
  *   atan2; the 61 icons (all drawn, inside their margin, named); the 12 vector cursors at
- *   1x, 1.5x and 2x in both themes (hotspot, opaque body and contrasting outline, clear
- *   background, premultiplied, BGRA = RGBA) and the 16 frames of progress and wait (each
- *   different, the loop closing as smoothly as it runs); on Linux, X11 wire encoding.
+ *   32, 48 and 64 px in both themes (hotspot, light rim and dark body, a soft black shadow
+ *   that fades out inside the image, clear background, premultiplied, BGRA = RGBA), the 48
+ *   frames of progress and wait (all different, the loop closing as smoothly as it runs, a
+ *   fading clay comet) and the frame for a clock; on Linux, X11 wire encoding.
  *
  *   test_core [--fuzz N]     N malformed vectors per seed font (default 400)
  */
@@ -1782,73 +1783,123 @@ static void test_icons(void) {
     aui_destroy(ctx);
 }
 
+/* the vector cursors: a light rim and a dark body on a 32-unit canvas, a soft black shadow that
+ * fades out inside the image, 48 frames for PROGRESS and WAIT, the frame for a clock */
 static void test_cursors(void) {
     static const float scales[3] = {1.0f, 1.5f, 2.0f};
-    static uint8_t a[96 * 96 * 4], b[96 * 96 * 4], frames[AUI_CURSOR_FRAMES][96 * 96 * 4];
-    int c, k, d, i, bad = 0, nobody = 0, noink = 0, opaque_bg = 0, swap = 0, hot = 0, accent = 0;
-    CHECK(aui_cursor_size(1.0f) == 32 && aui_cursor_size(1.5f) == 42 && aui_cursor_size(2.0f) == 56 && aui_cursor_size(3.0f) == 84 &&
-              aui_cursor_size(9.0f) == 96,
-          "cursor sizes 32 / 42 / 56 / 84, at most 96");
+    static uint8_t a[96 * 96 * 4], b[96 * 96 * 4], frames[AUI_CURSOR_FRAMES][48 * 48 * 4];
+    int c, k, d, i, bad = 0, hot = 0, swap = 0, noshadow = 0, norim = 0, nobody = 0, noclear = 0, edge = 0, minshadow = 1 << 30;
+    CHECK(aui_cursor_size(1.0f) == 32 && aui_cursor_size(1.5f) == 48 && aui_cursor_size(2.0f) == 64 && aui_cursor_size(3.0f) == 96 &&
+              aui_cursor_size(9.0f) == 96 && aui_cursor_size(0.5f) == 32,
+          "cursor sizes 32 / 48 / 64 / 96, from 32 to 96");
     for (k = 0; k < 3; k++)
         for (d = 0; d < 2; d++)
             for (c = 0; c < AUI_CURSOR_COUNT; c++) {
-                int size = aui_cursor_size(scales[k]), hx = -1, hy = -1, hx2, hy2, body = 0, ink = 0, clear = 0, clay = 0;
+                int size = aui_cursor_size(scales[k]), hx = -1, hy = -1, hx2, hy2, x, y, shadow = 0, rim = 0, body = 0, clear = 0;
                 aui_cursor_raster(c, size, d, 0.3f, AUI_PIX_RGBA8, a, &hx, &hy);
                 aui_cursor_raster(c, size, d, 0.3f, AUI_PIX_BGRA8, b, &hx2, &hy2);
                 hot += hx < 0 || hy < 0 || hx >= size || hy >= size || hx != hx2 || hy != hy2;
-                for (i = 0; i < size * size; i++) {
-                    const uint8_t *q = a + i * 4;
-                    int lo = AUI_MIN(q[0], AUI_MIN(q[1], q[2])), hi = AUI_MAX(q[0], AUI_MAX(q[1], q[2]));
-                    bad += q[0] > q[3] || q[1] > q[3] || q[2] > q[3]; /* premultiplied */
-                    body += q[3] == 255 && lo > 200;
-                    ink += q[3] == 255 && hi < 110;
-                    clear += q[3] == 0;
-                    clay += q[3] == 255 && q[0] > q[2] + 60;
-                    swap += q[0] != b[i * 4 + 2] || q[2] != b[i * 4] || q[1] != b[i * 4 + 1] || q[3] != b[i * 4 + 3];
-                }
+                for (y = 0; y < size; y++)
+                    for (x = 0; x < size; x++) {
+                        const uint8_t *q = a + (y * size + x) * 4, *r = b + (y * size + x) * 4;
+                        int lo = AUI_MIN(q[0], AUI_MIN(q[1], q[2])), hi = AUI_MAX(q[0], AUI_MAX(q[1], q[2]));
+                        bad += q[0] > q[3] || q[1] > q[3] || q[2] > q[3]; /* premultiplied */
+                        shadow += hi == 0 && q[3] > 0 && q[3] < 160;      /* pure black, half transparent */
+                        rim += q[3] >= 230 && lo >= 200;
+                        body += c == AUI_CURSOR_NOT_ALLOWED ? q[3] == 255 && q[0] > 150 && q[1] < 130 && q[2] < 120
+                                                            : q[3] == 255 && hi < 60;
+                        clear += q[3] == 0;
+                        swap += q[0] != r[2] || q[1] != r[1] || q[2] != r[0] || q[3] != r[3];
+                        if (x == 0 || y == 0 || x == size - 1 || y == size - 1) edge = AUI_MAX(edge, q[3]);
+                    }
+                minshadow = AUI_MIN(minshadow, shadow);
+                noshadow += shadow < size;
+                norim += rim < 3;
                 nobody += body < 3;
-                noink += ink < 3;
-                opaque_bg += clear < size * size / 4 || a[3] != 0; /* the corner is clear */
-                if (c == AUI_CURSOR_PROGRESS || c == AUI_CURSOR_WAIT || c == AUI_CURSOR_CROSSHAIR) accent += clay < 1;
+                noclear += clear < size * size / 3;
             }
     CHECK(!hot, "hotspots inside the image, the same in both formats (%d)", hot);
     CHECK(!bad, "premultiplied: no channel above alpha (%d)", bad);
-    CHECK(!nobody && !noink, "every cursor has an opaque light body and a contrasting ink outline (%d, %d)", nobody, noink);
-    CHECK(!opaque_bg, "every cursor stands on a clear background (%d)", opaque_bg);
+    CHECK(!noshadow, "every cursor at 32, 48 and 64 px in both themes casts a soft black shadow (at least %d pixels)", minshadow);
+    CHECK(edge <= 8, "no shadow cut off: the outermost pixels nearly clear (alpha %d at most)", edge);
+    CHECK(!norim && !nobody, "a light rim and a dark body (red for not-allowed) in both themes (%d, %d)", norim, nobody);
+    CHECK(!noclear, "every cursor stands on a clear background (%d)", noclear);
     CHECK(!swap, "RGBA and BGRA are the same pixels (%d)", swap);
-    CHECK(!accent, "the clay accent in the animated cursors and the crosshair (%d)", accent);
     {
         int hx, hy;
-        aui_cursor_raster(AUI_CURSOR_ARROW, 56, 0, 0, AUI_PIX_RGBA8, a, &hx, &hy);
-        CHECK(a[(hy * 56 + hx) * 4 + 3] > 0 && a[((hy - 2) * 56 + hx) * 4 + 3] < 255 && hx < 12 && hy < 12,
-              "the arrow's hotspot is its tip (%d, %d)", hx, hy);
+        aui_cursor_raster(AUI_CURSOR_ARROW, 64, 0, 0, AUI_PIX_RGBA8, a, &hx, &hy);
+        CHECK(a[(hy * 64 + hx) * 4 + 3] > 0 && a[((hy - 3) * 64 + hx) * 4 + 3] < 40 && a[(hy * 64 + hx - 3) * 4 + 3] < 40 && hx == 11 &&
+                  hy == 6,
+              "the arrow's hotspot is the pixel of its tip (%d, %d)", hx, hy);
+        aui_cursor_raster(AUI_CURSOR_HAND, 64, 0, 0, AUI_PIX_RGBA8, a, &hx, &hy);
+        CHECK(hx == 23 && hy == 8 && a[(hy * 64 + hx) * 4 + 3] > 0 && a[((hy - 3) * 64 + hx) * 4 + 3] < 40,
+              "the hand's hotspot is its fingertip (%d, %d)", hx, hy);
+        aui_cursor_raster(AUI_CURSOR_WAIT, 64, 0, 0, AUI_PIX_RGBA8, a, &hx, &hy);
+        CHECK(hx == 31 && hy == 31, "the wait cursor's hotspot is its centre (%d, %d)", hx, hy);
     }
-    /* the animations: 16 frames, each different from the next, closing the loop as smoothly */
+    /* the animations: 48 frames, all different, each from the next too, the loop closing as
+     * smoothly as it runs, a clay comet that fades */
     for (c = AUI_CURSOR_PROGRESS; c <= AUI_CURSOR_WAIT; c++) {
         long diff[AUI_CURSOR_FRAMES], sum = 0;
-        int f, same = 0, hx, hy;
-        for (f = 0; f < AUI_CURSOR_FRAMES; f++) aui_cursor_raster(c, 42, 0, (float)f / AUI_CURSOR_FRAMES, AUI_PIX_RGBA8, frames[f], &hx, &hy);
+        int f, g, same = 0, equal = 0, hx, hy, nocomet = 0, nofade = 0;
+        const char *name = c == AUI_CURSOR_WAIT ? "WAIT" : "PROGRESS";
+        for (f = 0; f < AUI_CURSOR_FRAMES; f++) {
+            int bright = 0, faded = 0;
+            aui_cursor_raster(c, 48, 0, (float)f / AUI_CURSOR_FRAMES, AUI_PIX_RGBA8, frames[f], &hx, &hy);
+            for (i = 0; i < 48 * 48; i++) {
+                const uint8_t *q = frames[f] + i * 4;
+                if (q[3] == 255 && q[0] > q[1] && q[1] > q[2] && q[0] > q[2] + 60) bright += q[0] > 170;
+                if (q[3] == 255 && q[0] > q[2] + 12 && q[0] > 40 && q[0] < 120) faded++;
+            }
+            nocomet += bright < 3;
+            nofade += faded < 3;
+        }
         for (f = 0; f < AUI_CURSOR_FRAMES; f++) {
             const uint8_t *x = frames[f], *y = frames[(f + 1) % AUI_CURSOR_FRAMES];
             diff[f] = 0;
-            for (i = 0; i < 42 * 42 * 4; i++) diff[f] += x[i] > y[i] ? x[i] - y[i] : y[i] - x[i];
+            for (i = 0; i < 48 * 48 * 4; i++) diff[f] += x[i] > y[i] ? x[i] - y[i] : y[i] - x[i];
             same += diff[f] == 0;
             if (f < AUI_CURSOR_FRAMES - 1) sum += diff[f];
+            for (g = f + 1; g < AUI_CURSOR_FRAMES; g++) equal += !memcmp(frames[f], frames[g], 48 * 48 * 4);
         }
         sum /= AUI_CURSOR_FRAMES - 1;
-        CHECK(!same, "%s: 16 frames, each different from the next", c == AUI_CURSOR_WAIT ? "WAIT" : "PROGRESS");
+        CHECK(!same && !equal, "%s: 48 frames, all different (%d equal pairs)", name, equal);
         CHECK(diff[AUI_CURSOR_FRAMES - 1] * 2 > sum && diff[AUI_CURSOR_FRAMES - 1] < sum * 2,
-              "%s: the loop closes as smoothly as it runs (%ld against %ld)", c == AUI_CURSOR_WAIT ? "WAIT" : "PROGRESS",
-              diff[AUI_CURSOR_FRAMES - 1], sum);
+              "%s: the loop closes as smoothly as it runs (%ld against %ld)", name, diff[AUI_CURSOR_FRAMES - 1], sum);
+        CHECK(!nocomet && !nofade, "%s: a bright clay head and a fading tail in every frame (%d, %d)", name, nocomet, nofade);
     }
     {
         int hx, hy;
-        aui_cursor_raster(AUI_CURSOR_PROGRESS, 42, 0, 1.25f, AUI_PIX_RGBA8, a, &hx, &hy);
-        aui_cursor_raster(AUI_CURSOR_PROGRESS, 42, 0, 0.25f, AUI_PIX_RGBA8, b, &hx, &hy);
-        CHECK(!memcmp(a, b, 42 * 42 * 4), "phase wraps around 1");
-        aui_cursor_raster(-3, 42, 0, 0, AUI_PIX_RGBA8, a, &hx, &hy);
-        aui_cursor_raster(AUI_CURSOR_ARROW, 42, 0, 0, AUI_PIX_RGBA8, b, &hx, &hy);
-        CHECK(!memcmp(a, b, 42 * 42 * 4), "an unknown cursor draws the arrow");
+        aui_cursor_raster(AUI_CURSOR_PROGRESS, 48, 0, 1.25f, AUI_PIX_RGBA8, a, &hx, &hy);
+        aui_cursor_raster(AUI_CURSOR_PROGRESS, 48, 0, 0.25f, AUI_PIX_RGBA8, b, &hx, &hy);
+        CHECK(!memcmp(a, b, 48 * 48 * 4), "phase wraps around 1");
+        aui_cursor_raster(-3, 48, 0, 0, AUI_PIX_RGBA8, a, &hx, &hy);
+        aui_cursor_raster(AUI_CURSOR_ARROW, 48, 0, 0, AUI_PIX_RGBA8, b, &hx, &hy);
+        CHECK(!memcmp(a, b, 48 * 48 * 4), "an unknown cursor draws the arrow");
+    }
+    /* the frame for a clock: 48 a turn of 0.8 s, so one every sixtieth of a second */
+    {
+        double big = 1e300, inf = big * big, nan = inf - inf, t;
+        int last = 0, steps = 0, back = 0, seen[AUI_CURSOR_FRAMES] = {0}, off = 0, n;
+        CHECK(aui_cursor_anim_frame(0.0) == 0 && aui_cursor_anim_frame(AUI_CURSOR_PERIOD) == 0 && aui_cursor_anim_frame(-1e-6) == 47 &&
+                  aui_cursor_anim_frame(-0.4) == 24 && aui_cursor_anim_frame(0.4) == 24 && aui_cursor_anim_frame(0.8 - 1e-6) == 47,
+              "anim frame at 0, a whole turn, just before 0, half a turn either side, just before a turn");
+        CHECK(aui_cursor_anim_frame(nan) == 0 && aui_cursor_anim_frame(inf) == 0 && aui_cursor_anim_frame(-inf) == 0,
+              "anim frame of NaN and infinities: 0");
+        for (n = 0, t = 1e9; n < 7; n++, t *= 10) off += aui_cursor_anim_frame(t) < 0 || aui_cursor_anim_frame(t) >= AUI_CURSOR_FRAMES;
+        for (n = 0; n <= 200; n++) off += aui_cursor_anim_frame(n * AUI_CURSOR_PERIOD + 1e-9) != 0;
+        CHECK(!off, "anim frame in [0, 47] at huge clocks, 0 just past every turn (%d off)", off);
+        for (n = 0; n <= 80000; n++) { /* a tenth of a millisecond at a time over a turn */
+            int f = aui_cursor_anim_frame(n * 1e-5);
+            if (n == 80000) break;
+            seen[f] = 1;
+            steps += f != last;
+            back += f < last || f > last + 1;
+            last = f;
+        }
+        for (n = 0, off = 0; n < AUI_CURSOR_FRAMES; n++) off += !seen[n] || aui_cursor_anim_frame(n / 60.0 + 1e-6) != n;
+        CHECK(!back && steps == AUI_CURSOR_FRAMES - 1 && !off, "anim frame steps 0, 1, ... 47 over a turn, frame n from n / 60 s (%d, %d, %d)",
+              back, steps, off);
     }
 }
 

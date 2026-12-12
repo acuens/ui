@@ -12,10 +12,11 @@
  * that moving, resizing and double-click to maximize are the system's own.
  *
  * Cursors are the UI's vector cursors (aui_cursor_raster) made into 32-bit alpha cursors
- * with CreateIconIndirect at the window's scale and theme; WM_SETCURSOR sets them over the
- * client area and over every border and corner, WM_TIMER turns progress and wait through
- * their 16 frames without drawing a frame of the window. aui_app.system_cursors keeps the
- * system's.
+ * with CreateIconIndirect at the window's scale and theme: the ten static ones at once, the
+ * 48 frames of progress or wait when first shown. WM_SETCURSOR sets them over the client area
+ * and over every border and corner; a high-resolution waitable timer, waited on with the
+ * frame timer, turns the animated ones at 60 frames a second, locked to the clock, without
+ * drawing a frame of the window. aui_app.system_cursors keeps the system's.
  */
 #if defined(_WIN32)
 
@@ -256,9 +257,16 @@ typedef struct win {
     int timer_armed;
     int tracking;
     dpi_win_fn dpi_for_window;
-    /* the UI's vector cursors as hardware cursors, for one size and theme */
+    /* the UI's vector cursors as hardware cursors, for one size and theme; the frames of
+     * PROGRESS and WAIT baked when first shown */
     HCURSOR cur[AUI_CURSOR_COUNT], anim[2][AUI_CURSOR_FRAMES];
-    int cur_size, cur_dark, anim_idx, anim_timer;
+    int cur_size, cur_dark, anim_idx, anim_built[2], anim_which, anim_armed;
+    HANDLE anim_timer; /* the next frame of an animated cursor */
+    double anim_t0;    /* when it began: frames follow the clock from there */
+    /* AUI_CURSOR_DEBUG: what the cursors cost and what the animation timer did */
+    int dbg, dbg_steps, dbg_set, dbg_frames, dbg_tick_frames, dbg_quiet, dbg_ngap;
+    double dbg_first, dbg_last, dbg_input;
+    float dbg_gap[256];
 } win;
 
 static win g_win;
@@ -370,30 +378,48 @@ static void free_cursors(HCURSOR *c, int n) {
         if (c[i]) DestroyIcon(c[i]);
 }
 
-/* the whole set for the window's scale and theme; the old set goes once the new one is set */
+static int animated(int c) { return c == AUI_CURSOR_PROGRESS || c == AUI_CURSOR_WAIT; }
+static const char *const ANIM_NAME[2] = {"PROGRESS", "WAIT"};
+
+/* the 48 frames of PROGRESS (0) or WAIT (1), baked the first time one is shown */
+static void ensure_anim(win *w, int which) {
+    int f, failed = 0;
+    double t0 = aui_time();
+    if (w->anim_built[which] || w->app->system_cursors) return;
+    for (f = 0; f < AUI_CURSOR_FRAMES; f++) {
+        w->anim[which][f] = make_cursor(AUI_CURSOR_PROGRESS + which, w->cur_size, w->cur_dark, (float)f / AUI_CURSOR_FRAMES);
+        failed += !w->anim[which][f];
+    }
+    w->anim_built[which] = 1;
+    if (w->dbg)
+        fprintf(stderr, "aui: %s: %d frames baked at %d px (%s) in %.2f ms, %d failed\n", ANIM_NAME[which], AUI_CURSOR_FRAMES,
+                w->cur_size, w->cur_dark ? "dark" : "light", (aui_time() - t0) * 1000.0, failed);
+}
+
+/* the ten static cursors for the window's scale and theme; the animated frames are dropped
+ * (baked again at once if one is on show); the old handles go once the new one is set */
 static HCURSOR cursor_handle(win *w, int c);
 static void build_cursors(win *w) {
     HCURSOR old[AUI_CURSOR_COUNT + 2 * AUI_CURSOR_FRAMES];
-    int size = aui_cursor_size(w->scale), dark = aui_theme_get(w->ctx)->dark, c, f, failed = 0;
+    int size = aui_cursor_size(w->scale), dark = aui_theme_get(w->ctx)->dark, c, failed = 0;
+    double t0 = aui_time();
     if (w->app->system_cursors) return;
     memcpy(old, w->cur, sizeof w->cur);
     memcpy(old + AUI_CURSOR_COUNT, w->anim, sizeof w->anim);
+    memset(w->anim, 0, sizeof w->anim);
+    w->anim_built[0] = w->anim_built[1] = 0;
     for (c = 0; c < AUI_CURSOR_COUNT; c++) {
-        w->cur[c] = c == AUI_CURSOR_PROGRESS || c == AUI_CURSOR_WAIT ? NULL : make_cursor(c, size, dark, 0);
-        failed += !w->cur[c] && c != AUI_CURSOR_PROGRESS && c != AUI_CURSOR_WAIT;
+        w->cur[c] = animated(c) ? NULL : make_cursor(c, size, dark, 0);
+        failed += !animated(c) && !w->cur[c];
     }
-    for (c = 0; c < 2; c++)
-        for (f = 0; f < AUI_CURSOR_FRAMES; f++) {
-            w->anim[c][f] = make_cursor(AUI_CURSOR_PROGRESS + c, size, dark, (float)f / AUI_CURSOR_FRAMES);
-            failed += !w->anim[c][f];
-        }
     w->cur_size = size;
     w->cur_dark = dark;
+    if (w->dbg)
+        fprintf(stderr, "aui: %d static vector cursors built at %d px (%s) in %.2f ms, %d failed\n", AUI_CURSOR_COUNT - 2, size,
+                dark ? "dark" : "light", (aui_time() - t0) * 1000.0, failed);
+    if (animated(w->cursor)) ensure_anim(w, w->cursor - AUI_CURSOR_PROGRESS);
     if (w->tracking) SetCursor(cursor_handle(w, w->cursor));
     free_cursors(old, AUI_CURSOR_COUNT + 2 * AUI_CURSOR_FRAMES);
-    if (getenv("AUI_CURSOR_DEBUG"))
-        fprintf(stderr, "aui: %d vector cursors built at %d px (%s), %d failed\n", AUI_CURSOR_COUNT - 2 + 2 * AUI_CURSOR_FRAMES,
-                size, dark ? "dark" : "light", failed);
 }
 
 static HCURSOR cursor_handle(win *w, int c) {
@@ -419,15 +445,79 @@ static HCURSOR cursor_handle(win *w, int c) {
     return LoadCursorW(NULL, id);
 }
 
-/* the animated cursors turn on a 50 ms timer that only swaps the cursor: no frame is drawn;
- * any other cursor stops it */
-static void cursor_timer(win *w) {
-    int animated = !w->app->system_cursors && (w->cursor == AUI_CURSOR_PROGRESS || w->cursor == AUI_CURSOR_WAIT);
-    if (animated && !w->anim_timer) w->anim_timer = SetTimer(w->hwnd, 1, 1000 / 20, NULL) != 0;
-    if (!animated && w->anim_timer) {
-        KillTimer(w->hwnd, 1);
-        w->anim_timer = 0;
+/* The animated cursors follow the clock: the frame is aui_cursor_anim_frame(now - anim_t0),
+ * 60 a second. The timer is set a little past the next sixtieth of a second from anim_t0; a
+ * late wake-up waits for the boundary after it, so frames are skipped, never made up in a
+ * burst. It only swaps the cursor: no frame of the window is drawn. */
+static void anim_arm(win *w) {
+    double now = aui_time(), k = (double)(long long)((now - w->anim_t0) * 60.0) + 1.0;
+    LARGE_INTEGER due;
+    due.QuadPart = -(LONGLONG)((w->anim_t0 + k / 60.0 + 0.0002 - now) * 1e7) - 1;
+    w->anim_armed = w->anim_timer && SetWaitableTimer(w->anim_timer, &due, 0, NULL, NULL, FALSE);
+}
+
+static void anim_report(win *w) {
+    float g[256], t;
+    int n = w->dbg_ngap, i, j;
+    if (!w->dbg || !w->dbg_steps) return;
+    for (i = 0; i < n; i++) { /* sorted, for the median */
+        for (t = w->dbg_gap[i], j = i; j > 0 && g[j - 1] > t; j--) g[j] = g[j - 1];
+        g[j] = t;
     }
+    fprintf(stderr,
+            "aui: %s turned %.3f s: %d frames by its timer, %d set on screen, gap median %.2f ms (min %.2f, max %.2f); "
+            "%d window frames drawn meanwhile, %d without input\n",
+            ANIM_NAME[w->anim_which], w->dbg_last - w->dbg_first, w->dbg_steps, w->dbg_set, n ? (double)g[n / 2] : 0.0,
+            n ? (double)g[0] : 0.0, n ? (double)g[n - 1] : 0.0, w->frames - w->dbg_frames, w->dbg_quiet);
+}
+
+/* the cursor changed: an animated one bakes its frames if need be and starts the timer, any
+ * other stops it */
+static void cursor_anim(win *w) {
+    int on = !w->app->system_cursors && animated(w->cursor), which = w->cursor - AUI_CURSOR_PROGRESS;
+    if (on && (!w->anim_armed || which != w->anim_which)) {
+        if (w->anim_armed) anim_report(w);
+        else {
+            w->anim_t0 = aui_time();
+            w->anim_idx = 0;
+        }
+        ensure_anim(w, which);
+        w->anim_which = which;
+        w->dbg_steps = w->dbg_set = w->dbg_ngap = w->dbg_quiet = 0;
+        if (!w->anim_armed) anim_arm(w);
+    } else if (!on && w->anim_armed) {
+        CancelWaitableTimer(w->anim_timer);
+        w->anim_armed = 0;
+        anim_report(w);
+    }
+}
+
+/* the animation timer: the frame for this moment, on screen if the pointer is on the window */
+static void anim_tick(win *w) {
+    int idx;
+    double now = aui_time();
+    w->anim_armed = 0;
+    if (w->app->system_cursors || !animated(w->cursor)) return;
+    idx = aui_cursor_anim_frame(now - w->anim_t0);
+    if (idx != w->anim_idx) {
+        w->anim_idx = idx;
+        if (w->tracking) {
+            SetCursor(cursor_handle(w, w->cursor));
+            w->dbg_set++;
+        }
+        if (!w->dbg_steps++) {
+            w->dbg_first = now;
+            w->dbg_frames = w->dbg_tick_frames = w->frames;
+        } else if (w->dbg_ngap < 256) {
+            w->dbg_gap[w->dbg_ngap++] = (float)((now - w->dbg_last) * 1000.0);
+        }
+        /* frames drawn since the last step with no mouse or key input just before them: the
+         * animation must cause none */
+        if (w->frames != w->dbg_tick_frames && now - w->dbg_input > 0.1) w->dbg_quiet += w->frames - w->dbg_tick_frames;
+        w->dbg_tick_frames = w->frames;
+        w->dbg_last = now;
+    }
+    anim_arm(w);
 }
 
 static void clip_set(void *p, const char *utf8) {
@@ -576,8 +666,8 @@ static void do_frame(win *w) {
         GetCursorPos(&p);
         ScreenToClient(w->hwnd, &p);
         GetClientRect(w->hwnd, &cr);
+        cursor_anim(w); /* the frames of an animated cursor, before it is set */
         if (PtInRect(&cr, p) && GetForegroundWindow() == w->hwnd) SetCursor(cursor_handle(w, w->cursor));
-        cursor_timer(w);
     }
     update_ime(w);
     if (aui_quit_requested(w->ctx) || (w->app->exit_after_frames > 0 && w->frames >= w->app->exit_after_frames))
@@ -660,6 +750,8 @@ static void ime_string(HWND h, DWORD kind, aui_ctx *ctx, int result) {
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     win *w = &g_win;
     aui_ctx *ctx = w->ctx;
+    if (w->dbg && ((msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) || (msg >= WM_KEYFIRST && msg <= WM_KEYLAST) || msg == WM_MOUSELEAVE))
+        w->dbg_input = aui_time(); /* AUI_CURSOR_DEBUG: frames right after input are the input's */
     switch (msg) {
     case WM_CLOSE:
         w->closing = 1;
@@ -741,18 +833,13 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         default: break;
         }
         if (c >= 0 && (LOWORD(lp) == HTCLIENT || !w->app->system_cursors)) {
+            /* an animated cursor turns on while the pointer moves: the frame for this moment */
+            if (animated(c) && w->anim_armed) w->anim_idx = aui_cursor_anim_frame(aui_time() - w->anim_t0);
             SetCursor(cursor_handle(w, c));
             return TRUE;
         }
         break;
     }
-    case WM_TIMER:
-        if (wp == 1) { /* the next frame of an animated cursor: the cursor only, no frame drawn */
-            w->anim_idx = (w->anim_idx + 1) & (AUI_CURSOR_FRAMES - 1);
-            if (w->tracking) SetCursor(cursor_handle(w, w->cursor));
-            return 0;
-        }
-        break;
     case WM_MOUSEMOVE:
         if (!w->tracking) {
             TRACKMOUSEEVENT tme;
@@ -915,6 +1002,7 @@ int aui_run(aui_ctx *ctx, const aui_app *app) {
     ctx->plat = w;
     ctx->clip_set = clip_set;
     ctx->clip_get = clip_get;
+    w->dbg = getenv("AUI_CURSOR_DEBUG") != NULL;
     /* Per-Monitor DPI v2 where it exists (Windows 10 1703+), system DPI before that */
     if (user32) {
         set_ctx = (dpi_ctx_fn)(void (*)(void))GetProcAddress(user32, "SetProcessDpiAwarenessContext");
@@ -966,10 +1054,12 @@ int aui_run(aui_ctx *ctx, const aui_app *app) {
         DwmSetWindowAttribute(w->hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &pref, sizeof pref);
         SetWindowPos(w->hwnd, NULL, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
-    build_cursors(w); /* the vector cursors, at the window's scale */
+    build_cursors(w); /* the static vector cursors, at the window's scale */
     DragAcceptFiles(w->hwnd, TRUE);
     w->timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     if (!w->timer) w->timer = CreateWaitableTimerW(NULL, TRUE, NULL);
+    w->anim_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!w->anim_timer) w->anim_timer = CreateWaitableTimerW(NULL, FALSE, NULL);
     ShowWindow(w->hwnd, SW_SHOWDEFAULT);
     GetClientRect(w->hwnd, &r);
     make_dib(w, r.right - r.left, r.bottom - r.top);
@@ -997,15 +1087,29 @@ int aui_run(aui_ctx *ctx, const aui_app *app) {
             }
             continue; /* input that arrived during the frame */
         }
-        /* nothing to draw: sleep until a message or the frame timer */
-        res = MsgWaitForMultipleObjectsEx(w->timer_armed ? 1 : 0, &w->timer, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-        if (w->timer_armed && res == WAIT_OBJECT_0) {
-            w->timer_armed = 0;
-            w->need_frame = 1;
+        /* nothing to draw: sleep until a message, the frame timer or the cursor's next frame */
+        {
+            HANDLE hs[2];
+            DWORD nh = 0, ft = 9, at = 9;
+            if (w->timer_armed) hs[ft = nh++] = w->timer;
+            if (w->anim_armed) hs[at = nh++] = w->anim_timer;
+            res = MsgWaitForMultipleObjectsEx(nh, hs, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            if (res == WAIT_OBJECT_0 + ft) {
+                w->timer_armed = 0;
+                w->need_frame = 1;
+            } else if (res == WAIT_OBJECT_0 + at) {
+                anim_tick(w);
+            }
         }
     }
 done:
     if (w->timer) CloseHandle(w->timer);
+    if (w->anim_armed) {
+        CancelWaitableTimer(w->anim_timer);
+        w->anim_armed = 0;
+        anim_report(w);
+    }
+    if (w->anim_timer) CloseHandle(w->anim_timer);
     free_cursors(w->cur, AUI_CURSOR_COUNT); /* the window is gone: no cursor of ours is in use */
     free_cursors(&w->anim[0][0], 2 * AUI_CURSOR_FRAMES);
     if (w->dib) {

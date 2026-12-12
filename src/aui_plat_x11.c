@@ -16,9 +16,11 @@
  * through WM_CHANGE_STATE (ICCCM).
  *
  * Cursors: with the RENDER extension (0.5 or later, an ARGB32 picture format) the UI's
- * vector cursors are uploaded once into depth-32 pixmaps and made ARGB cursors with
- * RenderCreateCursor; the animated ones turn by ChangeWindowAttributes alone, every 50 ms
- * from the poll timeout. Without RENDER, or with aui_app.system_cursors, the cursor font.
+ * vector cursors are uploaded into depth-32 pixmaps and made ARGB cursors with
+ * RenderCreateCursor: the ten static ones at once, the 48 frames of progress or wait when
+ * first shown. The animated ones turn by ChangeWindowAttributes alone, 60 frames a second
+ * locked to the clock, from the poll timeout. Without RENDER, or with
+ * aui_app.system_cursors, the cursor font.
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -452,8 +454,8 @@ typedef struct x11 {
     int render, render_op, depth32;  /* RENDER usable, its major opcode; depth-32 pixmaps */
     uint32_t argb32, gc32;           /* the ARGB32 picture format; a GC for depth-32 pixmaps */
     uint32_t acur[AUI_CURSOR_COUNT], aanim[2][AUI_CURSOR_FRAMES];
-    int cur_dark, anim_idx;
-    double anim_next;                /* time of the next animation frame, 0: none */
+    int cur_size, cur_dark, anim_idx, anim_built[2]; /* frames of PROGRESS and WAIT: uploaded when first shown */
+    double anim_t0, anim_next;       /* when the animation began; its next frame, 0: none */
     int caption_armed;               /* the last press was on the title bar, at: */
     uint32_t caption_time;           /* its server time */
     int caption_x, caption_y;
@@ -864,12 +866,28 @@ static uint32_t shape_cursor(x11 *x, int shape) {
     return id ? id : font_cursor(x, shape);
 }
 
+static void ensure_anim(x11 *x, int which);
+
+/* the next frame boundary, a sixtieth of a second apart from anim_t0 (a little past it, so
+ * that the clock reads the new frame): a late wake-up skips frames, never bursts */
+static void anim_schedule(x11 *x) {
+    double now = aui_time(), k = (double)(long long)((now - x->anim_t0) * 60.0) + 1.0;
+    x->anim_next = x->anim_t0 + k / 60.0 + 0.0002;
+}
+
 static void set_cursor(x11 *x, int shape) {
+    int turning = x->render && animated(shape);
     if (shape < 0 || shape >= CUR_COUNT || shape == x->cursor) return;
+    if (turning) { /* its frames uploaded if need be; the clock starts unless one was turning */
+        ensure_anim(x, shape - AUI_CURSOR_PROGRESS);
+        if (!x->anim_next) x->anim_t0 = aui_time();
+        x->anim_idx = aui_cursor_anim_frame(aui_time() - x->anim_t0);
+    }
     window_cursor(x, shape_cursor(x, shape));
     x->cursor = shape;
-    /* an animated cursor turns: one ChangeWindowAttributes every 50 ms, nothing else */
-    x->anim_next = x->render && animated(shape) ? aui_time() + 0.05 : 0;
+    /* an animated cursor turns: one ChangeWindowAttributes a frame, nothing else */
+    if (turning) anim_schedule(x);
+    else x->anim_next = 0;
 }
 
 /* RENDER 0.5 or later with an ARGB32 picture format (A 24, R 16, G 8, B 0, 8 bits each) and
@@ -1007,30 +1025,43 @@ static void free_cursor_ids(x11 *x, uint32_t *ids, int n) {
         }
 }
 
-/* every shape and frame for the scale and theme, uploaded once; the window's cursor switched
- * to the new set before the old one is freed */
+/* the 48 frames of PROGRESS (0) or WAIT (1), uploaded the first time one is shown */
+static void ensure_anim(x11 *x, int which) {
+    int f, failed = 0;
+    if (!x->render || x->anim_built[which]) return;
+    for (f = 0; f < AUI_CURSOR_FRAMES; f++) {
+        x->aanim[which][f] = argb_cursor(x, AUI_CURSOR_PROGRESS + which, x->cur_size, x->cur_dark, (float)f / AUI_CURSOR_FRAMES);
+        failed += !x->aanim[which][f];
+    }
+    x->anim_built[which] = 1;
+    if (getenv("AUI_CURSOR_DEBUG"))
+        fprintf(stderr, "aui: %s: %d frames uploaded through RENDER at %d px (%s), %d failed\n", which ? "WAIT" : "PROGRESS",
+                AUI_CURSOR_FRAMES, x->cur_size, x->cur_dark ? "dark" : "light", failed);
+}
+
+/* the ten static shapes for the scale and theme, uploaded at once; the animated frames are
+ * dropped (uploaded again at once if one is on show); the window's cursor switched to the
+ * new set before the old one is freed */
 static void build_cursors(x11 *x) {
     uint32_t old[AUI_CURSOR_COUNT + 2 * AUI_CURSOR_FRAMES];
-    int size = aui_cursor_size(x->scale), dark = aui_theme_get(x->ctx)->dark, c, f, shape = x->cursor, failed = 0;
+    int size = aui_cursor_size(x->scale), dark = aui_theme_get(x->ctx)->dark, c, shape = x->cursor, failed = 0;
     if (!x->render) {
         if (getenv("AUI_CURSOR_DEBUG")) fprintf(stderr, "aui: no RENDER ARGB cursors: the cursor font\n");
         return;
     }
     memcpy(old, x->acur, sizeof x->acur);
     memcpy(old + AUI_CURSOR_COUNT, x->aanim, sizeof x->aanim);
+    memset(x->aanim, 0, sizeof x->aanim);
+    x->anim_built[0] = x->anim_built[1] = 0;
     for (c = 0; c < AUI_CURSOR_COUNT; c++) {
         x->acur[c] = animated(c) ? 0 : argb_cursor(x, c, size, dark, 0);
         failed += !animated(c) && !x->acur[c];
     }
-    for (c = 0; c < 2; c++)
-        for (f = 0; f < AUI_CURSOR_FRAMES; f++) {
-            x->aanim[c][f] = argb_cursor(x, AUI_CURSOR_PROGRESS + c, size, dark, (float)f / AUI_CURSOR_FRAMES);
-            failed += !x->aanim[c][f];
-        }
+    x->cur_size = size;
     x->cur_dark = dark;
     if (getenv("AUI_CURSOR_DEBUG"))
-        fprintf(stderr, "aui: %d vector cursors built at %d px (%s) through RENDER, %d failed\n",
-                AUI_CURSOR_COUNT - 2 + 2 * AUI_CURSOR_FRAMES, size, dark ? "dark" : "light", failed);
+        fprintf(stderr, "aui: %d static vector cursors built at %d px (%s) through RENDER, %d failed\n", AUI_CURSOR_COUNT - 2,
+                size, dark ? "dark" : "light", failed);
     if (shape >= 0) {
         x->cursor = -1;
         set_cursor(x, shape);
@@ -1038,14 +1069,18 @@ static void build_cursors(x11 *x) {
     free_cursor_ids(x, old, AUI_CURSOR_COUNT + 2 * AUI_CURSOR_FRAMES);
 }
 
-/* the next frame of an animated cursor, when its time has come */
+/* the frame of an animated cursor for this moment, when the next boundary has come; the
+ * cursor is changed only when the frame did */
 static void anim_step(x11 *x) {
     double now = aui_time();
+    int idx;
     if (!x->anim_next || now < x->anim_next) return;
-    x->anim_idx = (x->anim_idx + 1) & (AUI_CURSOR_FRAMES - 1);
-    window_cursor(x, shape_cursor(x, x->cursor));
-    x->anim_next += 0.05;
-    if (x->anim_next < now) x->anim_next = now + 0.05; /* late: no burst to catch up */
+    idx = aui_cursor_anim_frame(now - x->anim_t0);
+    if (idx != x->anim_idx) {
+        x->anim_idx = idx;
+        window_cursor(x, shape_cursor(x, x->cursor));
+    }
+    anim_schedule(x);
 }
 
 static int create_window(x11 *x, const char *title, int w, int h, int decorated) {
@@ -1602,7 +1637,7 @@ int aui_run(aui_ctx *ctx, const aui_app *app) {
     while (!x->quit) {
         double wait = aui_next_frame(ctx);
         /* no sleeping on the socket while queued events wait; an animated cursor wakes the
-         * loop every 50 ms for its next frame, a static window not at all */
+         * loop at each sixtieth of a second for its next frame, a static window not at all */
         int timeout = x->need_frame || x->evq_n ? 0 : wait < 0 ? -1 : (int)(wait * 1000.0 + 0.999), r;
         if (x->anim_next) {
             int at = (int)((x->anim_next - aui_time()) * 1000.0 + 0.999);

@@ -48,8 +48,9 @@ DARK_TIP = bytes([34, 32, 30])          # a tooltip card on ink black: mix(canva
 TITLE_Y = 26
 THEME_DX, DIRTY_DX, MIN_DX, MAX_DX, CLOSE_DX = 159, 197, 105, 63, 21   # centres, from the right edge
 TIP_Y = 51
-CURSOR_SET = 10 + 2 * 16  # the UI's ARGB cursors: ten static shapes, then PROGRESS and WAIT, 16 frames each
-HRESIZE, NWSE, PROGRESS, WAIT = 2, 7, 10, 26  # their places in a set
+CURSOR_SET = 10    # the UI's static ARGB cursors, uploaded at once (ARROW .. NOT_ALLOWED)
+ANIM_FRAMES = 48   # PROGRESS and WAIT: 48 frames each, uploaded when first shown
+HRESIZE, NWSE = 2, 7  # their places in a set
 
 
 def cursor_card(i, W, H):
@@ -524,15 +525,19 @@ def menu_and_window(x, W, H, report):
 
 
 def animated_cursors(x, W, H, report):
-    """the fourth tab's cursor cards: an animated cursor turns by ChangeWindowAttributes alone"""
+    """the fourth tab's cursor cards: an animated cursor uploads its 48 frames when first
+    shown, then turns by ChangeWindowAttributes alone, 60 frames a second"""
     cur = x.argb[-CURSOR_SET:]
     x.settle()  # the page drawn and quiet first: this mock is slow at copying frames
-    for name, card, first in (("PROGRESS", 10, PROGRESS), ("WAIT", 11, WAIT)):
-        frames = [c[0] for c in cur[first:first + 16]]
+    for name, card in (("PROGRESS", 10), ("WAIT", 11)):
+        made = len(x.argb)
         x.motion(*cursor_card(card, W, H))
+        x.run_until(lambda: len(x.argb) >= made + ANIM_FRAMES, 20, f"{name}: its frames uploaded")
         t0 = time.time()
         while time.time() - t0 < 0.4:  # the card's hover is drawn
             x.pump(0.02)
+        check(len(x.argb) == made + ANIM_FRAMES, f"{name}: {ANIM_FRAMES} ARGB frames uploaded when first shown ({len(x.argb) - made})")
+        frames = [c[0] for c in x.argb[made:made + ANIM_FRAMES]]
         puts, all_log = x.put_images, []
         # the median gap, not the count: a busy machine may stall the stream, and a late frame
         # is skipped, never made up in a burst; up to three windows of 1.5 s, so that a busy
@@ -541,20 +546,21 @@ def animated_cursors(x, W, H, report):
             n = len(x.cursor_log)
             t0 = time.time()
             while time.time() - t0 < 1.5:
-                x.pump(0.02)
+                x.pump(0.005)
             stamps = [t for t, _ in x.cursor_log[n:]]
             log = [c for _, c in x.cursor_log[n:]]
             all_log += log
             gaps = sorted(b - a for a, b in zip(stamps, stamps[1:]))
             median = gaps[len(gaps) // 2] if gaps else 0
-            if len(log) >= 12 and 0.040 <= median <= 0.065:
+            if len(log) >= 40 and 0.012 <= median <= 0.028:
                 break
-        check(len(log) >= 12 and 0.040 <= median <= 0.065 and all(c in frames for c in all_log),
-              f"{name}: a new frame every {median * 1000:.0f} ms, its own ({len(log)} in 1.5 s, window {attempt + 1})")
+        check(len(log) >= 40 and 0.012 <= median <= 0.028 and all(c in frames for c in all_log),
+              f"{name}: a new frame every {median * 1000:.1f} ms, its own ({len(log)} in 1.5 s, window {attempt + 1})")
         log = all_log
         check(all(log[i] != log[i + 1] for i in range(len(log) - 1)), f"{name}: every change a new frame")
         check(x.put_images == puts, f"{name}: turning draws nothing ({x.put_images - puts} PutImage)")
-        report[name] = (len(log), median)
+        report[name] = (len(log), median, len(set(log)))
+    made = len(x.argb)
     x.motion(*cursor_card(0, W, H))  # back to a static cursor: the timer stops
     t0 = time.time()
     while time.time() - t0 < 0.4:
@@ -563,7 +569,8 @@ def animated_cursors(x, W, H, report):
     t0 = time.time()
     while time.time() - t0 < 1.2:
         x.pump(0.1)
-    check(x.win_cursor == cur[0][0] and x.requests == before, f"the arrow card: a static cursor, nothing sent ({x.requests - before})")
+    check(x.win_cursor == cur[0][0] and x.requests == before and len(x.argb) == made,
+          f"the arrow card: a static cursor, nothing sent ({x.requests - before})")
 
 
 def full_session(demo, listener, display, xauth, cookie, scenario, render=True, extra=()):
@@ -584,9 +591,10 @@ def full_session(demo, listener, display, xauth, cookie, scenario, render=True, 
         motif = x.props.get(x.atom("_MOTIF_WM_HINTS"))
         check(motif and motif[0] == x.atom("_MOTIF_WM_HINTS") and motif[1] == 32 and struct.unpack("<5I", motif[2]) == (2, 0, 0, 0, 0),
               f"_MOTIF_WM_HINTS: decorations, none ({motif})")
-        if render:  # the UI's vector cursors, uploaded once as 32-bit ARGB cursors
+        if render:  # the UI's static vector cursors, uploaded at once as 32-bit ARGB cursors
             check(len(x.argb) == CURSOR_SET and not x.glyph_cursors,
-                  f"{CURSOR_SET} ARGB cursors made through RENDER, none from the cursor font ({len(x.argb)})")
+                  f"{CURSOR_SET} static ARGB cursors made through RENDER, no animation frames yet, none from the cursor font "
+                  f"({len(x.argb)})")
             # the window's cursor is set after the first frame is sent: wait for it
             x.run_until(lambda: x.win_cursor == x.argb[0][0], 10, "the window shows the UI's arrow")
             check(x.argb[0][2] < x.argb[0][1] // 3 and x.argb[0][3] < x.argb[0][1] // 3, "the arrow's hotspot at its tip")
@@ -611,7 +619,8 @@ def full_session(demo, listener, display, xauth, cookie, scenario, render=True, 
             x.settle()
             check(x.pixel(5, 60) == DARK_PAGE, f"ink-black page colour after the theme button: {x.pixel(5, 60).hex()}")
             check(len(x.argb) == 2 * CURSOR_SET and all(c[0] in x.freed for c in x.argb[:CURSOR_SET]) and
-                  x.win_cursor in [c[0] for c in x.argb[CURSOR_SET:]], "the cursors redrawn for the ink-black theme, the old ones freed")
+                  x.win_cursor in [c[0] for c in x.argb[CURSOR_SET:]],
+                  "the ten static cursors redrawn for the ink-black theme, the old ten freed, no animation frames")
             # tooltips: none on the button just clicked, though the pointer rests on it; on its
             # neighbour one shows after the hover delay, from one wake-up, and then the window
             # sends nothing at all while it rests
@@ -744,8 +753,9 @@ def main():
 
         # the fourth tab: the animated cursors turn by ChangeWindowAttributes alone
         rep = full_session(demo, lst, ":%d" % disp, xauth, cookie, "cursors", True, ["--tab", "3"])
-        print(f"x11 mock: animated vector cursors: PROGRESS {rep['PROGRESS'][0]} and WAIT {rep['WAIT'][0]} frames in 1.5 s "
-              f"(median {rep['PROGRESS'][1] * 1000:.0f} and {rep['WAIT'][1] * 1000:.0f} ms), "
+        print(f"x11 mock: animated vector cursors: 48 ARGB frames each uploaded when first shown; PROGRESS {rep['PROGRESS'][0]} "
+              f"and WAIT {rep['WAIT'][0]} cursor changes in 1.5 s (median {rep['PROGRESS'][1] * 1000:.1f} and "
+              f"{rep['WAIT'][1] * 1000:.1f} ms, {rep['PROGRESS'][2]} and {rep['WAIT'][2]} distinct frames), "
               f"no PutImage while they turn; back on the arrow: 0 requests")
         lst.close()
 
@@ -779,9 +789,10 @@ def main():
                     rc, err = finish(proc, 60)
                     check(rc == 0, f"Xvfb run exit {rc}: {err}")
                     check("error" not in err, f"Xvfb accepted every request, the RENDER cursors included: {err.strip()[-400:]}")
-                    check("aui: 42 vector cursors built at 32 px (light) through RENDER, 0 failed" in err,
+                    check("aui: 10 static vector cursors built at 32 px (light) through RENDER, 0 failed" in err,
                           f"Xvfb: the vector cursors made through RENDER, not the cursor font: {err.strip()[-400:]}")
-                    print(f"x11 mock: real Xvfb :{n}: 40 frames, 42 ARGB vector cursors made through RENDER without one X error, clean exit")
+                    print(f"x11 mock: real Xvfb :{n}: 40 frames, 10 static ARGB vector cursors made through RENDER without one X error, "
+                          f"clean exit")
                 finally:
                     srv.terminate()
                     srv.wait(10)

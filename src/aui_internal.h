@@ -356,6 +356,10 @@ struct aui_ctx {
  * physical; flags AUI_PATH_FILL / AUI_PATH_STROKE (0: stroke) */
 void aui_svg_emit(aui_cmd_list *cl, const char *d, float ox, float oy, float scale, float stroke_w, aui_color color,
                   uint32_t flags);
+/* the animated cursors: one turn in AUI_CURSOR_PERIOD seconds, AUI_CURSOR_FRAMES frames, so
+ * 60 frames a second; the frame for a time since the animation began, in [0, FRAMES) */
+#define AUI_CURSOR_PERIOD 0.80
+int aui_cursor_anim_frame(double elapsed);
 const char *aui_icon_svg(int icon); /* the built-in icon's parts, "" for the window controls */
 void aui_icon_draw(aui_ctx *ctx, int icon, aui_rect r, aui_color c, float sw);
 

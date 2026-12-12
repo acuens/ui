@@ -9,7 +9,7 @@
                                           artifacts kept one day, release with a separate publish job
     audit.py --privacy .                  personal paths, tokens, keys and e-mail addresses in files,
                                           git objects and commits; commit identity; file modes
-    audit.py --png DIR                    the seven snapshots: valid PNG (CRC, zlib, filters decoded
+    audit.py --png DIR                    the eight snapshots: valid PNG (CRC, zlib, filters decoded
                                           here), size, theme colours at known pixels, the 1-pixel
                                           window border, the title bar buttons, the context menu,
                                           the tooltip, the icons and cursors page
@@ -338,8 +338,9 @@ DARK = {"page": (0x0B, 0x0D, 0x0E), "canvas": (0x11, 0x13, 0x15), "border": (69,
 
 def audit_png(d):
     themes = {"demo-light.png": LIGHT, "demo-dark.png": DARK, "demo-type.png": LIGHT, "demo-image.png": DARK,
-              "demo-menu.png": LIGHT, "demo-tooltip.png": LIGHT, "demo-icons.png": LIGHT}
-    cards = ("demo-light.png", "demo-dark.png", "demo-menu.png", "demo-tooltip.png")  # the overview: a card at (24, 74)
+              "demo-menu.png": LIGHT, "demo-tooltip.png": LIGHT, "demo-icons.png": LIGHT, "demo-icons-dark.png": DARK}
+    # the overview and the icons tab: a card at (24, 74)
+    cards = ("demo-light.png", "demo-dark.png", "demo-menu.png", "demo-tooltip.png", "demo-icons.png", "demo-icons-dark.png")
     sizes, summary = set(), []
     for name, th in themes.items():
         page = th["page"]
@@ -420,30 +421,45 @@ def audit_png(d):
                     n = n + 1 if tuple(rows[y][x * ch:x * ch + 3]) == line else 0
                     outline = max(outline, n)
             check(outline >= int(60 * s), f"{name}: the tooltip card's outline ({outline} pixels in a row)")
-        if name == "demo-icons.png":
-            # the fourth tab: 61 icons in a grid of 76 x 62 cells, sixteen a row, each with ink in its
-            # 22-unit box; the PROGRESS and WAIT cards below with the clay of their arcs
+        if name in ("demo-icons.png", "demo-icons-dark.png"):
+            # the fourth tab, in both themes: 61 icons in a grid of 76 x 62 cells, sixteen a row,
+            # each with ink in its 22-unit box (dark ink on paper, light ink on the ink-black
+            # card); below, twelve cursor cards, each preview with the cursor's dark body (on
+            # paper) or its light rim (on ink), and the PROGRESS and WAIT cards with the clay of
+            # their comets (a warm hue: red over green over blue)
+            dark = th is DARK
+
+            def inked(c):
+                return min(c) > 150 if dark else max(c) < 110
             empty = []
             for i in range(61):
                 x0, y0 = 32 + (i % 16) * 76 + 25, 108 + (i // 16) * 62 + 8
                 ink = sum(1 for y in range(int(y0 * s), int((y0 + 22) * s)) for x in range(int(x0 * s), int((x0 + 22) * s))
-                          if max(rows[y][x * ch:x * ch + 3]) < 110)
+                          if inked(rows[y][x * ch:x * ch + 3]))
                 if ink < 8:
                     empty.append(i)
             check(not empty, f"{name}: every icon of the grid drawn (empty cells {empty})")
             top = 54 + 4 * 62
             cy, chh = 66 + top + 12 + 12 + 30, (720 - top - 12 - 24 - 30 - 12) / 2
             cw = (1216 - 60) / 6
-            for card in (10, 11):
+            blank, clays = [], []
+            for card in range(12):
                 x0, y0 = 32 + (card % 6) * (cw + 12), cy + (card // 6) * (chh + 12)
-                clay = sum(1 for y in range(int(y0 * s), int((y0 + chh) * s)) for x in range(int(x0 * s), int((x0 + cw) * s))
-                           if all(abs(a - b) <= 24 for a, b in zip(rows[y][x * ch:x * ch + 3], (0xA8, 0x4C, 0x12))))
-                check(clay >= 40, f"{name}: the {'PROGRESS' if card == 10 else 'WAIT'} cursor's clay arcs ({clay} pixels)")
+                area = [rows[y][x * ch:x * ch + 3] for y in range(int((y0 + 30) * s), int((y0 + chh - 26) * s))
+                        for x in range(int(x0 * s), int((x0 + cw) * s))]
+                drawn = sum(1 for c in area if (min(c) > 200 if dark else max(c) < 60 or c[0] > 150 and c[1] < 90))  # or the red
+                if drawn < 20:
+                    blank.append(card)
+                if card >= 10:
+                    clay = sum(1 for c in area if c[0] > c[1] > c[2] and c[0] - c[2] > 60 and c[0] > 120)
+                    clays.append(clay)
+                    check(clay >= 40, f"{name}: the {'PROGRESS' if card == 10 else 'WAIT'} cursor's clay comets ({clay} pixels)")
+            check(not blank, f"{name}: every cursor card shows its cursor (blank cards {blank})")
         summary.append(f"{name} {w}x{h} {len(colours)} colours")
     check(len(sizes) == 1, f"one size for all snapshots: {sizes}")
     print(f"audit png: {', '.join(summary)}; valid PNG (CRC, zlib, filters), theme page and card colours exact, 1-pixel "
           f"window border, title bar buttons, the context menu's hovered and danger items, the tooltip's card, text and outline, "
-          f"the 61 icons and the animated cursors' clay")
+          f"the 61 icons and the 12 cursor previews in both themes, the animated cursors' clay comets")
 
 
 def main():

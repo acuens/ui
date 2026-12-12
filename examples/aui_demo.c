@@ -6,8 +6,9 @@
  *                               drawn whole by the UI: border, title bar and its buttons too
  *   aui_demo --snapshot DIR     renders demo-light.png, demo-dark.png, demo-type.png,
  *                               demo-image.png, demo-menu.png (the table's context menu),
- *                               demo-tooltip.png (a title bar button's tooltip) and
- *                               demo-icons.png (the built-in icons and the vector cursors)
+ *                               demo-tooltip.png (a title bar button's tooltip),
+ *                               demo-icons.png and demo-icons-dark.png (the built-in icons
+ *                               and the vector cursors, both themes)
  *                               (1280 x 800 logical at --scale, default 1.5)
  *   aui_demo --bench            timings: 100,000-row table frame, dirty refresh, glyphs,
  *                               SIMD against the scalar reference
@@ -698,8 +699,9 @@ static void tab_image(aui_ctx *ctx, aui_rect r) {
     aui_imageview(ctx, r, &D.view, D.img, D.nimg);
 }
 
-/* cursor previews: the vector cursors as images for the window's scale and theme, at twice
- * their size; PROGRESS and WAIT as four phases at 1.25 times */
+/* cursor previews: the vector cursors as images for the window's scale and theme, shadow
+ * included, a third larger than the hardware cursor (64 pixels at 1.5x); PROGRESS and WAIT
+ * as four phases, 0, 0.25, 0.5 and 0.75 of a turn, at the cursor's own size */
 #define PREVIEWS (AUI_CURSOR_COUNT + 6)
 #define PREVIEW_MAX 128
 static uint8_t *prev_px; /* PREVIEWS images of prev_size squared, allocated (a static array would
@@ -708,8 +710,8 @@ static aui_image prev_img[PREVIEWS];
 static int prev_size, prev_dark = -1;
 static uint32_t prev_gen;
 
-static void make_previews(int size, int dark) {
-    int i, k, n = 0, p, small = size * 5 / 8;
+static void make_previews(int size, int small, int dark) {
+    int i, k, n = 0, p;
     uint8_t *buf = realloc(prev_px, (size_t)PREVIEWS * (size_t)size * (size_t)size * 4);
     if (!buf) return;
     prev_px = buf;
@@ -747,9 +749,10 @@ static void tab_icons(aui_ctx *ctx, aui_rect r) {
     const aui_theme *t = aui_theme_get(ctx);
     float s = aui_scale(ctx), img, cw, ch;
     aui_rect top, c, cell, b;
-    int i, k, n = 0, cols, rows, size = (int)(56.0f * s + 0.5f);
+    int i, k, n = 0, cols, rows, small = aui_cursor_size(s), size = small * 4 / 3;
     char buf[64];
     if (size > PREVIEW_MAX) size = PREVIEW_MAX;
+    if (small > size) small = size;
     /* the icons: 72 x 58 cells, the name under each, the enum name in a tooltip */
     cols = (int)((r.w - 32) / 76);
     if (cols < 1) cols = 1;
@@ -787,10 +790,11 @@ static void tab_icons(aui_ctx *ctx, aui_rect r) {
     card(ctx, r);
     c = aui_inset(r, 16, 12);
     aui_text_box(ctx, aui_cut_top(&c, 24),
-                 "全矢量硬件指针：12 种，悬停卡片即可体验；PROGRESS / WAIT 为 16 帧矢量动画，每 50 ms 只切换硬件光标，不重绘界面", 12, t->muted,
+                 "全矢量硬件指针：12 种（静态轮廓源自 mocu-xcursor，CC0），悬停卡片即可体验；PROGRESS / WAIT 为 48 帧彗尾动画，"
+                 "60 FPS 只切换硬件光标，不重绘界面", 12, t->muted,
                  AUI_TEXT_ELLIPSIS);
     aui_cut_top(&c, 6);
-    if (prev_size != size || prev_dark != t->dark) make_previews(size, t->dark);
+    if (prev_size != size || prev_dark != t->dark) make_previews(size, small, t->dark);
     if (!prev_px) return;
     cw = (c.w - 5 * 12) / 6;
     ch = (c.h - 12) / 2;
@@ -820,7 +824,7 @@ static void tab_icons(aui_ctx *ctx, aui_rect r) {
         b = cell;
         b.y = cell.y + ch - 26;
         b.h = 20;
-        aui_text_box(ctx, b, frames > 1 ? "16 帧 · 0.8 秒一圈" : hover ? "当前指针" : "悬停体验", 11, hover ? t->accent : t->muted,
+        aui_text_box(ctx, b, frames > 1 ? "48 帧 · 60 FPS · 0.8 秒一圈" : hover ? "当前指针" : "悬停体验", 11, hover ? t->accent : t->muted,
                      AUI_TEXT_CENTER);
     }
 }
@@ -1132,8 +1136,8 @@ static void show_tooltip(aui_ctx *ctx, offscreen *o, float scale) {
 
 static int snapshot(aui_ctx *ctx, const char *dir, float scale) {
     static const char *names[] = {"demo-light.png", "demo-dark.png", "demo-type.png", "demo-image.png", "demo-menu.png",
-                                  "demo-tooltip.png", "demo-icons.png"};
-    static const int tabs[] = {0, 0, 1, 2, 0, 0, 3}, darks[] = {0, 1, 0, 1, 0, 0, 0};
+                                  "demo-tooltip.png", "demo-icons.png", "demo-icons-dark.png"};
+    static const int tabs[] = {0, 0, 1, 2, 0, 0, 3, 3}, darks[] = {0, 1, 0, 1, 0, 0, 0, 1};
     offscreen o;
     int i, w = (int)(1280 * scale + 0.5f), h = (int)(800 * scale + 0.5f);
     if (aui_make_dir(dir)) {
@@ -1147,7 +1151,7 @@ static int snapshot(aui_ctx *ctx, const char *dir, float scale) {
     D.table.sort_desc = D.sort_desc = 1;
     resort();
     snap_clock = aui_time();
-    for (i = 0; i < 7; i++) {
+    for (i = 0; i < 8; i++) {
         char path[1024];
         size_t len = 0;
         uint8_t *png;
@@ -1155,7 +1159,7 @@ static int snapshot(aui_ctx *ctx, const char *dir, float scale) {
         render_frame(ctx, &o, scale);
         if (i == 4) open_menu(ctx, &o, scale);
         if (i == 5) show_tooltip(ctx, &o, scale);
-        if (i == 6) aui_in_mouse_leave(ctx); /* the icons and cursors, nothing hovered */
+        if (i >= 6) aui_in_mouse_leave(ctx); /* the icons and cursors, nothing hovered */
         render_frame(ctx, &o, scale); /* settled: second frame of the same state */
         png = png_encode(o.px, w, h, w * 4, &len);
         snprintf(path, sizeof path, "%s/%s", dir, names[i]);

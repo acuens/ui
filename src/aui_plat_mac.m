@@ -11,8 +11,10 @@
  * on it (aui_window_hit) starts the system's window drag; a double click zooms.
  *
  * Cursors are the UI's vector cursors, rasterized at the backing scale into NSBitmapImageRep
- * images and made NSCursor objects; an NSTimer turns progress and wait through their 16
- * frames. aui_app.system_cursors keeps the system's cursors.
+ * images and made NSCursor objects: the ten static ones at once, the 48 frames of progress
+ * or wait when first shown. An NSTimer in the common run loop modes (so that it runs during
+ * a drag or a scroll too) turns them at 60 frames a second, locked to the clock, setting the
+ * cursor only. aui_app.system_cursors keeps the system's cursors.
  */
 #import <Cocoa/Cocoa.h>
 
@@ -163,9 +165,11 @@ static uint8_t *g_fb;
 static int g_w, g_h, g_frames, g_closing, g_dark = -1, g_cursor = -1;
 static float g_scale = 1.0f;
 static NSTimer *g_timer, *g_anim_timer;
-/* the UI's vector cursors as NSCursors, for one scale and theme */
+/* the UI's vector cursors as NSCursors, for one scale and theme; the frames of PROGRESS and
+ * WAIT made when first shown */
 static NSCursor *g_cur[AUI_CURSOR_COUNT], *g_anim[2][AUI_CURSOR_FRAMES];
-static int g_cur_size, g_cur_dark = -1, g_anim_idx;
+static int g_cur_size, g_cur_dark = -1, g_anim_idx, g_anim_built[2];
+static double g_anim_t0; /* when the animated cursor began: its frames follow the clock */
 
 /* one frame: the UI's rasterizer draws premultiplied RGBA, what an NSBitmapImageRep holds by
  * default; the image's size in points makes it sharp on the window's backing scale */
@@ -189,18 +193,30 @@ static NSCursor *make_cursor(int c, int size, int dark, float phase) {
     return [[NSCursor alloc] initWithImage:img hotSpot:NSMakePoint(hx / g_scale, hy / g_scale)];
 }
 
-/* the whole set again when the scale or the theme changed */
+static int animated(int c) { return c == AUI_CURSOR_PROGRESS || c == AUI_CURSOR_WAIT; }
+
+/* the ten static cursors again when the scale or the theme changed; the animated frames are
+ * dropped, made again when next shown */
 static void build_cursors(void) {
     int size = aui_cursor_size(g_scale), dark = aui_theme_get(g_ctx)->dark, c, f;
     if (g_app->system_cursors || (size == g_cur_size && dark == g_cur_dark)) return;
-    for (c = 0; c < AUI_CURSOR_COUNT; c++)
-        g_cur[c] = c == AUI_CURSOR_PROGRESS || c == AUI_CURSOR_WAIT ? nil : make_cursor(c, size, dark, 0);
-    for (c = 0; c < 2; c++)
-        for (f = 0; f < AUI_CURSOR_FRAMES; f++)
-            g_anim[c][f] = make_cursor(AUI_CURSOR_PROGRESS + c, size, dark, (float)f / AUI_CURSOR_FRAMES);
+    for (c = 0; c < AUI_CURSOR_COUNT; c++) g_cur[c] = animated(c) ? nil : make_cursor(c, size, dark, 0);
+    for (c = 0; c < 2; c++) {
+        for (f = 0; f < AUI_CURSOR_FRAMES; f++) g_anim[c][f] = nil;
+        g_anim_built[c] = 0;
+    }
     g_cur_size = size;
     g_cur_dark = dark;
     g_cursor = -1; /* set again from the new set */
+}
+
+/* the 48 frames of PROGRESS (0) or WAIT (1), made the first time one is shown */
+static void ensure_anim(int which) {
+    int f;
+    if (g_app->system_cursors || g_anim_built[which]) return;
+    for (f = 0; f < AUI_CURSOR_FRAMES; f++)
+        g_anim[which][f] = make_cursor(AUI_CURSOR_PROGRESS + which, g_cur_size, g_cur_dark, (float)f / AUI_CURSOR_FRAMES);
+    g_anim_built[which] = 1;
 }
 
 static NSCursor *cursor_for(int c) {
@@ -339,25 +355,34 @@ static int map_key(NSEvent *e) {
     [self frameNow];
 }
 
-/* an animated cursor turns on its own 50 ms timer, which only sets the next frame's cursor:
- * no frame is drawn; any other cursor stops it */
+/* an animated cursor: its frames made if need be, the frame for this moment, and a timer 60
+ * times a second in the common modes, which only sets the cursor (no frame is drawn); any
+ * other cursor stops it */
 - (void)animate {
-    int on = !g_app->system_cursors && (g_cursor == AUI_CURSOR_PROGRESS || g_cursor == AUI_CURSOR_WAIT);
-    if (on && !g_anim_timer) {
-        g_anim_timer = [NSTimer scheduledTimerWithTimeInterval:0.05
-                                                        target:self
-                                                      selector:@selector(animTick:)
-                                                      userInfo:nil
-                                                       repeats:YES];
-    } else if (!on && g_anim_timer) {
+    int on = !g_app->system_cursors && animated(g_cursor);
+    if (on) {
+        ensure_anim(g_cursor - AUI_CURSOR_PROGRESS);
+        if (!g_anim_timer) {
+            g_anim_t0 = aui_time();
+            g_anim_timer = [NSTimer timerWithTimeInterval:1.0 / 60.0
+                                                   target:self
+                                                 selector:@selector(animTick:)
+                                                 userInfo:nil
+                                                  repeats:YES];
+            [[NSRunLoop currentRunLoop] addTimer:g_anim_timer forMode:NSRunLoopCommonModes];
+        }
+        g_anim_idx = aui_cursor_anim_frame(aui_time() - g_anim_t0);
+    } else if (g_anim_timer) {
         [g_anim_timer invalidate];
         g_anim_timer = nil;
     }
 }
 
 - (void)animTick:(NSTimer *)t {
+    int idx = aui_cursor_anim_frame(aui_time() - g_anim_t0);
     (void)t;
-    g_anim_idx = (g_anim_idx + 1) & (AUI_CURSOR_FRAMES - 1);
+    if (idx == g_anim_idx) return;
+    g_anim_idx = idx;
     if (g_ctx->mouse_inside) [cursor_for(g_cursor) set];
 }
 
@@ -388,8 +413,8 @@ static int map_key(NSEvent *e) {
     build_cursors(); /* nothing to do unless the scale or the theme changed */
     if (aui_cursor(g_ctx) != g_cursor) {
         g_cursor = aui_cursor(g_ctx);
+        [self animate]; /* the frames of an animated cursor, before it is set */
         [cursor_for(g_cursor) set]; /* the window's own edges keep the system's resize cursors */
-        [self animate];
     }
     if (aui_ime_rect(g_ctx, NULL)) [[self inputContext] invalidateCharacterCoordinates];
     switch (aui_ctx_take_window_action(g_ctx)) { /* the UI's own title bar buttons */
@@ -668,8 +693,10 @@ int aui_run(aui_ctx *ctx, const aui_app *app) {
         {
             int c, f;
             for (c = 0; c < AUI_CURSOR_COUNT; c++) g_cur[c] = nil;
-            for (c = 0; c < 2; c++)
+            for (c = 0; c < 2; c++) {
                 for (f = 0; f < AUI_CURSOR_FRAMES; f++) g_anim[c][f] = nil;
+                g_anim_built[c] = 0;
+            }
             g_cur_size = 0;
             g_cur_dark = -1;
             g_cursor = -1;

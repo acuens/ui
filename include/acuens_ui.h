@@ -221,11 +221,11 @@ enum {
     AUI_CURSOR_ARROW = 0, AUI_CURSOR_IBEAM, AUI_CURSOR_HRESIZE, AUI_CURSOR_HAND, AUI_CURSOR_MOVE,
     AUI_CURSOR_VRESIZE, AUI_CURSOR_NESW, AUI_CURSOR_NWSE, /* the window's edges and corners */
     AUI_CURSOR_CROSSHAIR, AUI_CURSOR_NOT_ALLOWED,
-    AUI_CURSOR_PROGRESS, /* animated: an arrow and a turning clay arc */
-    AUI_CURSOR_WAIT,     /* animated: a turning clay spinner */
+    AUI_CURSOR_PROGRESS, /* animated: an arrow and a turning clay comet */
+    AUI_CURSOR_WAIT,     /* animated: a turning clay comet on a dark badge */
     AUI_CURSOR_COUNT
 };
-#define AUI_CURSOR_FRAMES 16 /* animation frames of PROGRESS and WAIT, 50 ms each */
+#define AUI_CURSOR_FRAMES 48 /* animation frames of PROGRESS and WAIT: 0.8 s a turn, 60 a second */
 
 /* Fed by the platform shells (and by tests) between frames. Positions in physical pixels. */
 void aui_in_mouse_move(aui_ctx *ctx, float x, float y);
@@ -262,12 +262,12 @@ aui_vec2 aui_size(aui_ctx *ctx);                      /* logical size of the fra
 void aui_set_debug_dirty(aui_ctx *ctx, int on);       /* red frames around redrawn regions */
 int aui_cursor(aui_ctx *ctx);                         /* AUI_CURSOR_* wanted by the frame */
 void aui_set_cursor(aui_ctx *ctx, int cursor);        /* a widget or the application asks for one this frame */
-/* Rasterizes one cursor frame (phase in [0, 1) for PROGRESS and WAIT) into size x size
- * premultiplied pixels (AUI_PIX_BGRA8 or AUI_PIX_RGBA8, cleared first) and gives its
- * hotspot in pixels. The drawing is on a 28-unit canvas: size = 28 x the scale (32 at least)
- * matches the UI. */
+/* Rasterizes one cursor frame (phase in [0, 1) for PROGRESS and WAIT), soft shadow included,
+ * into size x size premultiplied pixels (AUI_PIX_BGRA8 or AUI_PIX_RGBA8, cleared first) and
+ * gives its hotspot in pixels. The drawing is on a 32-unit canvas: size = 32 x the scale
+ * (32 at least) matches the UI. */
 void aui_cursor_raster(int cursor, int size, int dark, float phase, int format, uint8_t *out, int *hx, int *hy);
-int aui_cursor_size(float scale);                     /* clamp(round(28 x scale), 32, 96) */
+int aui_cursor_size(float scale);                     /* clamp(round(32 x scale), 32, 96) */
 int aui_ime_rect(aui_ctx *ctx, aui_irect *caret);     /* 1: a text field wants IME at caret (physical) */
 int aui_quit_requested(aui_ctx *ctx);
 void aui_quit(aui_ctx *ctx);

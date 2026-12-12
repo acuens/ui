@@ -84,18 +84,30 @@ The 61 icons are one table of names and paths (one string, no pointer to relocat
 `#` is filled and stroked, by `*` filled. The stroke grows with the icon (1.5 logical
 pixels on a 16-pixel icon, 1.8 on a 24-pixel one). Minimize, maximize and restore are not in the table: they stay on whole pixels.
 
-`aui_cursor.c` describes 12 cursors on a 28-unit canvas the same way — the body, its ink
-outline, a halo or an accent — and `aui_cursor_raster` draws one at `size = clamp(round(28 ·
-scale), 32, 96)` pixels for the warm paper or the ink-black theme into a premultiplied
-BGRA8 or RGBA8 buffer, with its hotspot. Progress and wait take a phase in `[0, 1)`:
-progress turns a 240° clay arc beside the arrow, wait two arcs whose length breathes; 16
-phases make a loop with no jump from the last frame to the first.
+`aui_cursor.c` draws 12 cursors on a 32-unit canvas, and `aui_cursor_raster` renders one at
+`size = clamp(round(32 · scale), 32, 96)` pixels (32, 48, 64, 96 at 1×, 1.5×, 2×, 3×) for
+the warm paper or the ink-black theme into a premultiplied BGRA8 or RGBA8 buffer, with its
+hotspot (the pixel holding the tip, the fingertip or the centre). The ten static outlines
+are the SVG paths of mocu-xcursor (CC0 1.0), on its 24-unit grid, placed and scaled on the
+canvas. Each is drawn in two passes: the rim colour filled and stroked at twice the rim's
+width (1.05 units on paper, 1.15 on ink), so that exactly the rim shows outside the shape,
+then the body colour filled over it — the stroke never eats into the shape. Then a soft
+shadow: the alpha, moved by (1, 1.8) units, blurred by three sliding box averages each way
+(radius 1.25 units, close to a Gaussian, integers only), black at 36 % on paper and 56 % on
+ink, put under the cursor (only alpha grows, so the colours stay clean).
 
-The shells make hardware cursors of these pixels once (and again when the scale or the
-theme changes); `aui_cursor` (or `aui_set_cursor` from a widget or the application) says
-which one the frame wants. The 32 animation frames are cursors as well, so a turning
-cursor costs a timer every 50 ms and a cursor change, never a frame of the window.
-`aui_app.system_cursors = 1` keeps the system's cursors.
+Progress and wait take a phase in `[0, 1)`: a dark badge with a light rim, and on it a clay
+comet computed per pixel — coverage from the distance to the ring (one pixel of
+anti-aliasing), a tail fading as the square of the angle behind the head over 300°, a round
+head, source-over. 48 phases make a turn of 0.8 s with no jump from the last to the first;
+`aui_cursor_anim_frame(seconds)` gives the frame for a time since the animation began, so
+the cursor turns at 60 frames a second locked to the clock, whatever the timer's jitter.
+
+The shells make hardware cursors of these pixels: the ten static ones at once (and again
+when the scale or the theme changes), the 48 frames of progress or wait the first time it
+is shown; `aui_cursor` (or `aui_set_cursor` from a widget or the application) says which
+one the frame wants. A turning cursor costs a timer every sixtieth of a second and a cursor
+change, never a frame of the window. `aui_app.system_cursors = 1` keeps the system's cursors.
 
 ## 3. Fonts
 
@@ -165,7 +177,7 @@ at all.
 | Menus, drops | menu drawn by the UI, `WM_DROPFILES` | menu drawn by the UI, XDND (`text/uri-list`) | menu drawn by the UI, `NSDraggingDestination` |
 | Frame without decorations | `WS_OVERLAPPEDWINDOW` kept; `WM_NCCALCSIZE` gives it all to the client (maximized: the monitor's work area), `WM_NCHITTEST` from `aui_window_hit`, `DwmExtendFrameIntoClientArea` and `DWMWCP_ROUND` | `_MOTIF_WM_HINTS` without decorations; title bar, edges and corners through `_NET_WM_MOVERESIZE`; `_NET_WM_STATE` maximize, `WM_CHANGE_STATE` minimize | titled, transparent title bar, `NSWindowStyleMaskFullSizeContentView`, the three buttons hidden; `performWindowDragWithEvent:`, `zoom:` |
 | System title bar (`decorated`) | `DWMWA_USE_IMMERSIVE_DARK_MODE` follows the theme | `_NET_WM_NAME` (UTF-8) | `NSAppearance` follows the theme |
-| Cursors | 32-bit alpha cursors from a `BITMAPV5HEADER` DIB through `CreateIconIndirect`; `WM_SETCURSOR` answers for the client and for every border and corner hit; `WM_TIMER` (50 ms) turns the animated ones; rebuilt on `WM_DPICHANGED` and on a theme change; `DestroyIcon` at exit | RENDER: a depth-32 pixmap, `RenderCreatePicture` in ARGB32, `RenderCreateCursor`, set with `ChangeWindowAttributes`; the poll timeout turns the animated ones; without RENDER (or a 32-bit format), the cursor font | `NSCursor` from an `NSBitmapImageRep`, an `NSTimer` for the animated ones |
+| Cursors | 32-bit alpha cursors from a `BITMAPV5HEADER` DIB through `CreateIconIndirect`; `WM_SETCURSOR` answers for the client and for every border and corner hit (the animated frame for that moment); a high-resolution waitable timer, waited on with the frame timer, turns the animated ones at each sixtieth of a second; rebuilt on `WM_DPICHANGED` and on a theme change; `DestroyIcon` at exit | RENDER: a depth-32 pixmap, `RenderCreatePicture` in ARGB32, `RenderCreateCursor`, set with `ChangeWindowAttributes`; the poll timeout turns the animated ones; without RENDER (or a 32-bit format), the cursor font | `NSCursor` from an `NSBitmapImageRep`; an `NSTimer` at 60 Hz in the common run loop modes for the animated ones |
 | Links | KERNEL32, USER32, GDI32, IMM32, SHELL32, DWMAPI, C runtime | `libc.so.6` only, GLIBC ≤ 2.34 | Cocoa, CoreGraphics, libobjc, libSystem |
 
 ### The window, drawn by the UI
@@ -251,6 +263,7 @@ rectangles become scissored partial redraws or are simply ignored.
 At 1920 × 1080 the frame buffer is 7.9 MiB (the shell's), the atlas 1 to 4 MiB, the glyph
 table 192 KiB, the display list about 80 bytes a command (a few hundred KiB for a full
 table), the tile hashes 32 KiB. Font files are mapped: only the pages of the glyphs used
-are resident. The 42 cursors of a window take 42 × size² × 4 bytes in the system (168 KiB
-at 1×, 289 KiB at 1.5×, 515 KiB at 2×; the 16 frames of one animation 64, 110 and 196 KiB);
-the SVG engine needs 32 KiB of stack for its 4096 points.
+are resident. The ten static cursors take 10 × size² × 4 bytes in the system (40 KiB at 1×,
+90 KiB at 1.5×, 160 KiB at 2×); the 48 frames of an animated cursor, made only once it is
+shown, 192, 432 and 768 KiB. The SVG engine needs 32 KiB of stack for its 4096 points, the
+cursor shadow 18 KiB.
