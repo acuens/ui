@@ -3,14 +3,15 @@
 
     audit.py --source .                   pure C99 core: public header, the five primitives, no
                                           third-party or platform libraries, no _GNU_SOURCE, no
-                                          libm, no global -mavx2, compiler flags, Bash 3.2 rules,
-                                          LF line endings
+                                          libm, no global -mavx2, no native popup menu, compiler
+                                          flags, Bash 3.2 rules, LF line endings
     audit.py --workflows .github/workflows   started only by hand, pinned actions, runners,
                                           artifacts kept one day, release with a separate publish job
     audit.py --privacy .                  personal paths, tokens, keys and e-mail addresses in files,
                                           git objects and commits; commit identity; file modes
-    audit.py --png DIR                    the four snapshots: valid PNG (CRC, zlib, filters decoded
-                                          here), size, theme colours at known pixels
+    audit.py --png DIR                    the five snapshots: valid PNG (CRC, zlib, filters decoded
+                                          here), size, theme colours at known pixels, the 1-pixel
+                                          window border, the title bar buttons, the context menu
 """
 import argparse
 import os
@@ -81,6 +82,13 @@ def audit_source(root):
         for inc in re.findall(r"#\s*(?:include|import)\s*<([^>]+)>", t):
             ok = inc in STD or inc in ALLOWED_PLATFORM.get(p, set())
             check(ok, f"{p}: <{inc}> is not on the allow-list")
+    # every popup menu is the UI's own: no native one on any platform, no dead interface for it
+    for p, apis in (("src/aui_plat_win.c", ("TrackPopupMenu", "CreatePopupMenu", "AppendMenu")),
+                    ("src/aui_plat_mac.m", ("popUpMenuPositioningItem", "menuChosen")),
+                    ("include/acuens_ui.h", ("aui_in_menu",)), ("src/aui_internal.h", ("native_menus", "aui_ctx_take_menu"))):
+        t = read(root, p)
+        for api in apis:
+            check(api not in t, f"{p}: {api} (popup menus are drawn by the UI)")
     rast = read(root, "src/aui_rast.c")
     check('__attribute__((target("avx2")))' in rast, "AVX2 code compiled per function (target attribute)")
     check("cpu_has_avx2" in rast and "xgetbv" in rast, "AVX2 chosen at run time (CPUID and XGETBV)")
@@ -111,7 +119,7 @@ def audit_source(root):
         with open(os.path.join(root, f), "rb") as fh:
             check(b"\r" not in fh.read(), f"{f}: LF line endings")
     print(f"audit source: layout, public header (stddef.h, stdint.h), the five primitives, {len(sources)} C sources "
-          f"without third-party headers, _GNU_SOURCE or libm, AVX2 per function with run-time dispatch, "
+          f"without third-party headers, _GNU_SOURCE or libm, no native popup menu, AVX2 per function with run-time dispatch, "
           f"C99 -Wall -Wextra -Werror, Bash 3.2-safe build.sh, LF ({checks} checks)")
 
 
@@ -301,12 +309,18 @@ def png_decode(path):
     return w, h, ch, rows
 
 
+LIGHT = {"page": (0xF1, 0xED, 0xE5), "canvas": (0xFA, 0xF8, 0xF4), "hover": (0xF5, 0xF1, 0xE9), "red": (0xA3, 0x32, 0x1F),
+         "border": (194, 188, 177)}  # border: mix(line, muted, 0.28), the focused window's
+DARK = {"page": (0x0B, 0x0D, 0x0E), "canvas": (0x11, 0x13, 0x15), "border": (69, 71, 73)}  # mix(line, muted, 0.35)
+
+
 def audit_png(d):
-    expect = {"demo-light.png": (0xF1, 0xED, 0xE5), "demo-dark.png": (0x0B, 0x0D, 0x0E),
-              "demo-type.png": (0xF1, 0xED, 0xE5), "demo-image.png": (0x0B, 0x0D, 0x0E)}
-    canvas = {"demo-light.png": (0xFA, 0xF8, 0xF4), "demo-dark.png": (0x11, 0x13, 0x15)}
+    themes = {"demo-light.png": LIGHT, "demo-dark.png": DARK, "demo-type.png": LIGHT, "demo-image.png": DARK,
+              "demo-menu.png": LIGHT}
+    cards = ("demo-light.png", "demo-dark.png", "demo-menu.png")  # the overview: a card at (24, 74)
     sizes, summary = set(), []
-    for name, page in expect.items():
+    for name, th in themes.items():
+        page = th["page"]
         w, h, ch, rows = png_decode(os.path.join(d, name))
         sizes.add((w, h))
         s = w / 1280.0  # logical 1280 x 800
@@ -315,9 +329,25 @@ def audit_png(d):
         def px(x, y):
             o = int(x * s) * ch
             return tuple(rows[int(y * s)][o:o + 3])
+
+        def phys(x, y):
+            return tuple(rows[y][x * ch:x * ch + 3])
         check(px(5, 60) == page, f"{name}: page colour at (5, 60) is {px(5, 60)}, want {page}")
-        if name in canvas:
-            check(px(24, 74) == canvas[name], f"{name}: card colour at (24, 74) is {px(24, 74)}, want {canvas[name]}")
+        if name in cards:
+            check(px(24, 74) == th["canvas"], f"{name}: card colour at (24, 74) is {px(24, 74)}, want {th['canvas']}")
+        # the window drawn whole by the UI: a border of exactly one pixel on all four sides
+        for where, (x, y) in (("left", (0, h // 2)), ("right", (w - 1, h // 2)), ("top", (w // 2, 0)), ("bottom", (w // 2, h - 1))):
+            check(phys(x, y) == th["border"], f"{name}: {where} border pixel {phys(x, y)}, want {th['border']}")
+        check(phys(1, h // 2) == page, f"{name}: the border is one pixel wide ({phys(1, h // 2)} next to it)")
+        # and its title bar's minimize, maximize and close glyphs, right-aligned in 42-unit buttons
+        for label, lx, least in (("minimize", 1280 - 126, 10), ("maximize", 1280 - 84, 40), ("close", 1280 - 42, 40)):
+            ink = 0
+            for y in range(1, int(52 * s) - 2):
+                r = rows[y]
+                for x in range(int(lx * s), int((lx + 42) * s)):
+                    c = r[x * ch:x * ch + 3]
+                    ink += max(abs(c[k] - th["canvas"][k]) for k in range(3)) > 60
+            check(ink >= least, f"{name}: the {label} button's glyph ({ink} pixels)")
         colours = set()
         for y in range(0, h, 3):
             r = rows[y]
@@ -332,9 +362,28 @@ def audit_png(d):
                     c = r[x:x + 3]
                     vivid += max(c) - min(c) > 150
             check(vivid > 5000, f"{name}: the test image's saturated colours ({vivid} samples)")
+        if name == "demo-menu.png":
+            # the context menu: its hovered item, a run of the hover colour 160 units wide, and
+            # the red "end process" item just above it, inside the card
+            hover, best = th["hover"], (0, 0, 0)
+            for y in range(h):
+                r, n = rows[y], 0
+                for x in range(w):
+                    n = n + 1 if tuple(r[x * ch:x * ch + 3]) == hover else 0
+                    if n > best[0]:
+                        best = (n, x - n + 1, y)
+            run, x0, y0 = best
+            check(run >= int(150 * s), f"{name}: the hovered menu item ({run} pixels of the hover colour in a row)")
+            top = y0
+            while top > 0 and tuple(rows[top - 1][(x0 + 2) * ch:(x0 + 2) * ch + 3]) == hover:
+                top -= 1
+            red = sum(1 for y in range(max(0, top - int(30 * s)), top) for x in range(x0, x0 + run)
+                      if tuple(rows[y][x * ch:x * ch + 3]) == th["red"])
+            check(red >= 5, f"{name}: the danger item above the hovered one is red ({red} pixels)")
         summary.append(f"{name} {w}x{h} {len(colours)} colours")
     check(len(sizes) == 1, f"one size for all snapshots: {sizes}")
-    print(f"audit png: {', '.join(summary)}; valid PNG (CRC, zlib, filters), theme page and card colours exact")
+    print(f"audit png: {', '.join(summary)}; valid PNG (CRC, zlib, filters), theme page and card colours exact, 1-pixel "
+          f"window border, title bar buttons, the context menu's hovered and danger items")
 
 
 def main():

@@ -9,7 +9,7 @@
 #                              --selftest and --snapshot with an independent PNG check; on Linux
 #                              also the unit tests under ASan + UBSan and test/x11_mock_test.py
 #   ./build.sh demo-bench      the demo's --bench (table frame, dirty refresh, glyphs, SIMD)
-#   ./build.sh snapshot [DIR]  the four PNG snapshots (default build/snapshots)
+#   ./build.sh snapshot [DIR]  the five PNG snapshots (default build/snapshots)
 #   ./build.sh audit [PART]    hard gates; PART: demo, source, workflows, privacy or all (default)
 #
 # Environment (all optional):
@@ -67,6 +67,13 @@ compiler() {
     echo "$cc"
 }
 
+is_clang() {
+    local defs
+    # read whole before matching: no `| grep -q` under pipefail
+    defs=$("$1" -dM -E -x c /dev/null 2>/dev/null || true)
+    case $defs in *__clang__*) return 0 ;; *) return 1 ;; esac
+}
+
 build_demo() {
     local cc flags=("${WARN[@]}" -ffunction-sections -fdata-sections)
     cc=$(compiler)
@@ -84,10 +91,11 @@ build_demo() {
         windows)
             # Static runtime (no libgcc / libwinpthread DLLs), GUI subsystem, ASLR and DEP.
             # No -fstack-protector: MinGW's libssp would import ADVAPI32. AVX2 is compiled per
-            # function and chosen at run time; unaligned vector moves keep AVX code safe on
-            # Windows' 16-byte aligned stacks.
-            flags+=(-static -s -mwindows "-Wl,--gc-sections" "-Wl,--dynamicbase" "-Wl,--nxcompat" "-Wl,--high-entropy-va"
-                "-Wa,-muse-unaligned-vector-move") ;;
+            # function and chosen at run time. GCC assumes 32-byte aligned stacks for AVX
+            # spills, Windows gives 16: its assembler is told to emit unaligned moves. Clang
+            # realigns the stack itself, and its assembler has no such option.
+            flags+=(-static -s -mwindows "-Wl,--gc-sections" "-Wl,--dynamicbase" "-Wl,--nxcompat" "-Wl,--high-entropy-va")
+            if ! is_clang "$cc"; then flags+=("-Wa,-muse-unaligned-vector-move"); fi ;;
     esac
     # PLAT_LIBS is empty on Linux; macOS's /bin/bash 3.2 calls "${a[@]}" of an empty array
     # unbound under set -u, hence the ${a[@]+"${a[@]}"} form throughout.

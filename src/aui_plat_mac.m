@@ -2,8 +2,13 @@
  * aui_plat_mac.m - the macOS shell: a thin Cocoa and CoreGraphics layer. NSApplication,
  * NSWindow and one NSView that shows the BGRA frame buffer through a CGImage (no copy),
  * Retina through backingScaleFactor, keyboard, mouse, smooth scrolling, text input with
- * marked text (NSTextInputClient), the clipboard, NSMenu popup menus and dropped files.
- * Links system frameworks only. Built with -fobjc-arc and -mmacosx-version-min=12.0.
+ * marked text (NSTextInputClient), the clipboard and dropped files. Popup menus are the UI's
+ * own. Links system frameworks only. Built with -fobjc-arc and -mmacosx-version-min=12.0.
+ *
+ * Without decorations (the default) the window is titled but its title bar is transparent,
+ * without a title and without the three buttons, and the view fills all of it: the native
+ * rounded corners, shadow and edge resizing remain, the UI draws the title bar, and a press
+ * on it (aui_window_hit) starts the system's window drag; a double click zooms.
  */
 #import <Cocoa/Cocoa.h>
 
@@ -154,7 +159,6 @@ static uint8_t *g_fb;
 static int g_w, g_h, g_frames, g_closing, g_dark = -1, g_cursor = -1;
 static float g_scale = 1.0f;
 static NSTimer *g_timer;
-static int g_menu_choice;
 
 static void clip_set(void *p, const char *utf8) {
     (void)p;
@@ -225,8 +229,11 @@ static int map_key(NSEvent *e) {
 }
 
 - (BOOL)isFlipped { return YES; }
+- (BOOL)isOpaque { return YES; } /* every pixel is drawn, opaque */
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)e { (void)e; return YES; }
+/* every press comes to the view, which decides by aui_window_hit what moves the window */
+- (BOOL)mouseDownCanMoveWindow { return NO; }
 
 - (void)updateTrackingAreas {
     if (_track) [self removeTrackingArea:_track];
@@ -272,19 +279,14 @@ static int map_key(NSEvent *e) {
     [self frameNow];
 }
 
-- (void)menuChosen:(NSMenuItem *)item {
-    g_menu_choice = (int)[item tag];
-}
-
 - (void)frameNow {
     aui_target t;
     aui_irect rects[AUI_MAX_DIRTY];
-    const aui_menu_item *items;
-    float mx, my;
     int n, i;
     if (g_closing || ![self window]) return;
     [self ensureBuffer];
     if (!g_fb) return;
+    g_ctx->maximized = [g_window isZoomed] ? 1 : 0;
     aui_begin(g_ctx, g_w, g_h, g_scale, aui_time());
     if (g_app->frame) g_app->frame(g_ctx, g_app->user);
     aui_end(g_ctx);
@@ -308,31 +310,17 @@ static int map_key(NSEvent *e) {
         case AUI_CURSOR_HRESIZE: [[NSCursor resizeLeftRightCursor] set]; break;
         case AUI_CURSOR_HAND: [[NSCursor pointingHandCursor] set]; break;
         case AUI_CURSOR_MOVE: [[NSCursor closedHandCursor] set]; break;
-        default: [[NSCursor arrowCursor] set]; break;
+        case AUI_CURSOR_VRESIZE: [[NSCursor resizeUpDownCursor] set]; break;
+        default: [[NSCursor arrowCursor] set]; break; /* the window's own edges show their cursors */
         }
     }
     if (aui_ime_rect(g_ctx, NULL)) [[self inputContext] invalidateCharacterCoordinates];
-    if (aui_ctx_take_menu(g_ctx, &items, &n, &mx, &my)) { /* a native menu, modal; its choice comes back as input */
-        NSMenu *m = [[NSMenu alloc] initWithTitle:@""];
-        [m setAutoenablesItems:NO];
-        for (i = 0; i < n; i++) {
-            NSMenuItem *it;
-            if (items[i].flags & AUI_MENU_SEPARATOR) {
-                [m addItem:[NSMenuItem separatorItem]];
-                continue;
-            }
-            it = [[NSMenuItem alloc] initWithTitle:[NSString stringWithUTF8String:items[i].label]
-                                            action:@selector(menuChosen:)
-                                     keyEquivalent:@""];
-            [it setTarget:self];
-            [it setTag:i + 1];
-            [it setEnabled:!(items[i].flags & AUI_MENU_DISABLED)];
-            [m addItem:it];
-        }
-        g_menu_choice = 0;
-        [m popUpMenuPositioningItem:nil atLocation:NSMakePoint(mx / g_scale, my / g_scale) inView:self];
-        aui_in_menu(g_ctx, g_menu_choice > 0 && g_menu_choice <= n ? items[g_menu_choice - 1].id : -1);
-        [self performSelector:@selector(frameNow) withObject:nil afterDelay:0];
+    switch (aui_ctx_take_window_action(g_ctx)) { /* the UI's own title bar buttons */
+    case AUI_WIN_MINIMIZE: [g_window miniaturize:nil]; break;
+    case AUI_WIN_MAXIMIZE:
+    case AUI_WIN_RESTORE: [g_window zoom:nil]; break;
+    case AUI_WIN_CLOSE: [g_window performSelector:@selector(close) withObject:nil afterDelay:0]; return;
+    default: break;
     }
     if (aui_quit_requested(g_ctx) || (g_app->exit_after_frames > 0 && g_frames >= g_app->exit_after_frames)) {
         [g_window performSelector:@selector(close) withObject:nil afterDelay:0];
@@ -399,7 +387,16 @@ static int map_key(NSEvent *e) {
 - (void)mouseDragged:(NSEvent *)e { [self pointer:e]; [self frameNow]; }
 - (void)rightMouseDragged:(NSEvent *)e { [self pointer:e]; [self frameNow]; }
 - (void)mouseExited:(NSEvent *)e { (void)e; aui_in_mouse_leave(g_ctx); [self frameNow]; }
-- (void)mouseDown:(NSEvent *)e { [self button:e which:AUI_MOUSE_LEFT down:1]; }
+- (void)mouseDown:(NSEvent *)e {
+    NSPoint p = [self convertPoint:[e locationInWindow] fromView:nil];
+    /* the UI's title bar: the system's own window drag, and zoom on a double click */
+    if (aui_window_hit(g_ctx, (float)p.x * g_scale, (float)p.y * g_scale) == AUI_HIT_CAPTION) {
+        if ([e clickCount] >= 2) [g_window zoom:nil];
+        else [g_window performWindowDragWithEvent:e];
+        return;
+    }
+    [self button:e which:AUI_MOUSE_LEFT down:1];
+}
 - (void)mouseUp:(NSEvent *)e { [self button:e which:AUI_MOUSE_LEFT down:0]; }
 - (void)rightMouseDown:(NSEvent *)e { [self button:e which:AUI_MOUSE_RIGHT down:1]; }
 - (void)rightMouseUp:(NSEvent *)e { [self button:e which:AUI_MOUSE_RIGHT down:0]; }
@@ -537,10 +534,15 @@ int aui_run(aui_ctx *ctx, const aui_app *app) {
         NSMenu *bar, *appmenu;
         NSMenuItem *item;
         NSRect r;
+        NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable |
+                                  NSWindowStyleMaskResizable;
         g_ctx = ctx;
         g_app = app;
         g_frames = 0;
         g_closing = 0;
+        ctx->decorated = app->decorated != 0;
+        ctx->maximized = 0;
+        if (!app->decorated) style |= NSWindowStyleMaskFullSizeContentView;
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
         del = [[AuiDelegate alloc] init];
@@ -553,13 +555,19 @@ int aui_run(aui_ctx *ctx, const aui_app *app) {
         [item setSubmenu:appmenu];
         [NSApp setMainMenu:bar];
         r = NSMakeRect(0, 0, app->width > 0 ? app->width : 1100, app->height > 0 ? app->height : 720);
-        g_window = [[NSWindow alloc] initWithContentRect:r
-                                               styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
-                                                         NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
-                                                 backing:NSBackingStoreBuffered
-                                                   defer:NO];
+        g_window = [[NSWindow alloc] initWithContentRect:r styleMask:style backing:NSBackingStoreBuffered defer:NO];
         [g_window setReleasedWhenClosed:NO];
         [g_window setTitle:[NSString stringWithUTF8String:app->title ? app->title : "Acuens UI"]];
+        if (!app->decorated) { /* the view fills the window; the title bar is the UI's */
+            [g_window setTitleVisibility:NSWindowTitleHidden];
+            [g_window setTitlebarAppearsTransparent:YES];
+            [[g_window standardWindowButton:NSWindowCloseButton] setHidden:YES];
+            [[g_window standardWindowButton:NSWindowMiniaturizeButton] setHidden:YES];
+            [[g_window standardWindowButton:NSWindowZoomButton] setHidden:YES];
+            /* the frame is the app's size: no title bar height on top of it any more */
+            [g_window setFrame:NSMakeRect([g_window frame].origin.x, [g_window frame].origin.y, r.size.width, r.size.height)
+                       display:NO];
+        }
         [g_window setContentMinSize:NSMakeSize(640, 420)];
         [g_window setDelegate:del];
         g_view = [[AuiView alloc] initWithFrame:r];
@@ -571,7 +579,6 @@ int aui_run(aui_ctx *ctx, const aui_app *app) {
         ctx->plat = (__bridge void *)g_view;
         ctx->clip_set = clip_set;
         ctx->clip_get = clip_get;
-        ctx->native_menus = 1;
         [NSApp activateIgnoringOtherApps:YES];
         [g_view frameNow];
         [NSApp run];
@@ -580,7 +587,6 @@ int aui_run(aui_ctx *ctx, const aui_app *app) {
         ctx->plat = NULL;
         ctx->clip_set = NULL;
         ctx->clip_get = NULL;
-        ctx->native_menus = 0;
         g_view = nil;
         g_window = nil;
         free(g_fb);

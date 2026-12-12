@@ -6,9 +6,12 @@
  *   huge glyph, cmap formats 4 and 12, short and long loca), and at least 200 malformed
  *   variants of it and of the system's fonts, which must fail cleanly (run under ASan and
  *   UBSan on Linux); analytic coverage against exact areas; every SIMD kernel against the
- *   scalar reference; partial rasterization equal to full rasterization; dirty tracking;
- *   the virtual table, text editing with multi-byte characters, IME composition, the image
- *   viewport, the popup menu, focus traversal, atlas eviction; on Linux, X11 wire encoding.
+ *   scalar reference; partial rasterization equal to full rasterization; dirty tracking and
+ *   the image command's defined bytes; the virtual table, text editing with multi-byte
+ *   characters, IME composition, the image viewport (fractional wheel zoom), the popup menu
+ *   drawn by the UI (mouse, keyboard, danger items, shortcut hints, edges, focus loss,
+ *   modality), the window frame's hit regions, border and buttons, focus traversal, atlas
+ *   eviction; on Linux, X11 wire encoding.
  *
  *   test_core [--fuzz N]     N malformed vectors per seed font (default 400)
  */
@@ -1107,6 +1110,33 @@ static void test_imageview(aui_ctx *ctx) {
         CHECK(n == 7 && lv[1].w == 32 && lv[1].h == 16 && lv[6].w == 1 && lv[6].h == 1, "mip chain (%d levels)", n);
         aui_image_mips_free(lv, n);
     }
+    /* the wheel: 18 % a notch; a trackpad's fraction of a notch zooms by that fraction of a
+     * step, never a whole one; at most 16 notches a frame */
+    {
+        static const float wheel[] = {0.1f, -0.1f, 2.5f, 1e9f, 0.05f};
+        double want[5], p16 = 1;
+        int k;
+        for (k = 0; k < 16; k++) p16 *= 1.18;
+        want[0] = 1.018;
+        want[1] = 1 / 1.018;
+        want[2] = 1.18 * 1.18 * 1.09;
+        want[3] = p16;
+        want[4] = 1.009;
+        for (k = 0; k < 5; k++) {
+            double got;
+            st.fit = 0;
+            st.zoom = 0.5f;
+            st.pan_x = 32;
+            st.pan_y = 16;
+            aui_in_mouse_move(ctx, 400, 300);
+            aui_in_wheel(ctx, 0, wheel[k]);
+            begin(ctx);
+            aui_imageview(ctx, r, &st, &img, 1);
+            aui_end(ctx);
+            got = (double)st.zoom / 0.5;
+            CHECK(got > want[k] * 0.9999 && got < want[k] * 1.0001, "wheel %g: zoom x %.5f, want x %.5f", (double)wheel[k], got, want[k]);
+        }
+    }
 }
 
 static void test_menu_focus(aui_ctx *ctx) {
@@ -1119,7 +1149,7 @@ static void test_menu_focus(aui_ctx *ctx) {
     begin(ctx);
     aui_popup_menu(ctx, items, 3);
     aui_end(ctx);
-    CHECK(ctx->menu_open, "without a native menu, the UI draws its own");
+    CHECK(ctx->menu_open, "the menu is drawn by the UI");
     aui_in_mouse_move(ctx, 210, 200 + 4 + 15);
     aui_in_mouse_button(ctx, AUI_MOUSE_LEFT, 1);
     begin(ctx);
@@ -1146,6 +1176,321 @@ static void test_menu_focus(aui_ctx *ctx) {
     i = i * 2 + aui_button(ctx, b, "second", AUI_BTN_SECONDARY, 0);
     aui_end(ctx);
     CHECK(i == 1, "Enter activates the focused button");
+}
+
+/* labels of the synthetic font's plain glyphs (A, O): the menu measures and draws them */
+static const aui_menu_item MENU5[] = {{1, "OAOA\tAO", AUI_MENU_DANGER},
+                                      {2, "AOAO", 0},
+                                      {0, NULL, AUI_MENU_SEPARATOR},
+                                      {3, "OA\tAOAOAOAOAOAOA", 0},
+                                      {4, "AAAA", AUI_MENU_DISABLED}};
+
+static void menu_open_at(aui_ctx *ctx, int w, int h, float x, float y) {
+    aui_in_mouse_move(ctx, x, y);
+    aui_begin(ctx, w, h, 1.0f, T += 0.016);
+    aui_popup_menu(ctx, MENU5, 5);
+    aui_end(ctx);
+}
+
+static int menu_frame(aui_ctx *ctx) { /* a frame with nothing but the menu; its result */
+    int r;
+    begin(ctx);
+    r = aui_menu_result(ctx);
+    aui_end(ctx);
+    return r;
+}
+
+static void key(aui_ctx *ctx, int k) { aui_in_key(ctx, k, 1, 0); aui_in_key(ctx, k, 0, 0); }
+
+static void test_menu(aui_ctx *ctx) {
+    const aui_theme *t = aui_theme_get(ctx);
+    aui_rect box;
+    uint32_t i;
+    int got, red = 0, seq[6], k;
+    float right = 0, need;
+    /* opened at the pointer, wide enough for the labels, the 24-unit gap and the hints */
+    menu_open_at(ctx, 800, 600, 200, 200);
+    box = ctx->menu_box;
+    CHECK(ctx->menu_open && box.x == 200 && box.y == 200, "menu at the pointer (%.0f, %.0f)", (double)box.x, (double)box.y);
+    need = 28 + AUI_MAX(aui_text_width(ctx, "OAOA", -1, 13, 0), aui_text_width(ctx, "AAAA", -1, 13, 0)) + 24 +
+           aui_text_width(ctx, "AOAOAOAOAOAOA", -1, 12, 0);
+    CHECK(box.w >= need && box.w >= 168 && box.h == 5 * 2 + 30 * 4 + 9, "menu %.0f x %.0f for %.0f of labels", (double)box.w, (double)box.h,
+          (double)need);
+    aui_in_mouse_move(ctx, 210, 200); /* on the card's padding, not on an item */
+    begin(ctx);
+    aui_end(ctx);
+    for (i = 0; i < ctx->cl.count; i++) { /* the danger item's red text, the hints at the right */
+        const aui_cmd *c = &ctx->cl.cmds[i];
+        if (c->type != AUI_CMD_GLYPH) continue;
+        red += c->u.glyph.color == t->red;
+        if ((float)(c->u.glyph.x + c->u.glyph.w) > right) right = (float)(c->u.glyph.x + c->u.glyph.w);
+    }
+    CHECK(red >= 4, "the danger item is red (%d red glyphs)", red);
+    CHECK(right <= box.x + box.w - 14 + 1 && right >= box.x + box.w - 14 - 8, "shortcut hints right-aligned (ink to %.0f, box to %.0f)",
+          (double)right, (double)(box.x + box.w));
+    CHECK(ctx->cursor == AUI_CURSOR_ARROW, "arrow off the items");
+    /* the keyboard: Down and Up over the enabled items only, wrapping; Enter chooses */
+    for (k = 0; k < 6; k++) {
+        key(ctx, k < 4 ? AUI_KEY_DOWN : AUI_KEY_UP);
+        menu_frame(ctx);
+        seq[k] = ctx->menu_hover;
+    }
+    CHECK(seq[0] == 0 && seq[1] == 1 && seq[2] == 3 && seq[3] == 0 && seq[4] == 3 && seq[5] == 1,
+          "Down / Up skip the separator and the disabled item: %d %d %d %d %d %d", seq[0], seq[1], seq[2], seq[3], seq[4], seq[5]);
+    key(ctx, AUI_KEY_ENTER); /* keys are the menu's at aui_begin: the choice is this frame's result */
+    got = menu_frame(ctx);
+    CHECK(got == 2 && !ctx->menu_open, "Enter chooses the highlighted item (%d)", got);
+    /* Escape closes without a choice; Space chooses */
+    menu_open_at(ctx, 800, 600, 200, 200);
+    key(ctx, AUI_KEY_ESCAPE);
+    got = menu_frame(ctx);
+    CHECK(!ctx->menu_open && got == -1, "Escape closes without a choice");
+    menu_open_at(ctx, 800, 600, 200, 200);
+    key(ctx, AUI_KEY_UP);
+    key(ctx, AUI_KEY_SPACE);
+    got = menu_frame(ctx);
+    CHECK(got == 3, "Up then Space chooses the last enabled item (%d)", got);
+    /* the mouse: hand on an item; a press on one item released on another chooses nothing;
+     * a disabled item cannot be clicked; a click chooses */
+    menu_open_at(ctx, 800, 600, 200, 200);
+    aui_in_mouse_move(ctx, 260, 205 + 15);
+    menu_frame(ctx);
+    CHECK(ctx->menu_hover == 0 && ctx->cursor == AUI_CURSOR_HAND, "hover and hand on an item");
+    aui_in_mouse_button(ctx, AUI_MOUSE_LEFT, 1);
+    menu_frame(ctx);
+    aui_in_mouse_move(ctx, 260, 205 + 45);
+    aui_in_mouse_button(ctx, AUI_MOUSE_LEFT, 0);
+    got = menu_frame(ctx);
+    got = menu_frame(ctx) > 0 ? 1 : got;
+    CHECK(ctx->menu_open && got <= 0, "pressed on one item, released on another: nothing chosen");
+    aui_in_mouse_move(ctx, 260, 205 + 30 * 3 + 9 + 15); /* the disabled item */
+    aui_in_mouse_button(ctx, AUI_MOUSE_LEFT, 1);
+    aui_in_mouse_button(ctx, AUI_MOUSE_LEFT, 0);
+    menu_frame(ctx);
+    CHECK(ctx->menu_open && ctx->menu_hover == -1 && ctx->cursor == AUI_CURSOR_ARROW, "a disabled item: no hover, no click");
+    aui_in_mouse_move(ctx, 260, 205 + 30 * 2 + 9 + 15);
+    aui_in_mouse_button(ctx, AUI_MOUSE_LEFT, 1);
+    aui_in_mouse_button(ctx, AUI_MOUSE_LEFT, 0);
+    menu_frame(ctx);
+    got = menu_frame(ctx);
+    CHECK(got == 3 && !ctx->menu_open, "a click chooses (%d)", got);
+    /* a click outside closes it and reaches nothing under it */
+    {
+        aui_rect b = {20, 20, 100, 30};
+        menu_open_at(ctx, 800, 600, 200, 200);
+        aui_in_mouse_move(ctx, 50, 30);
+        aui_in_mouse_button(ctx, AUI_MOUSE_LEFT, 1);
+        begin(ctx);
+        got = aui_button(ctx, b, "under", AUI_BTN_PRIMARY, 0);
+        aui_end(ctx);
+        aui_in_mouse_button(ctx, AUI_MOUSE_LEFT, 0);
+        begin(ctx);
+        got |= aui_button(ctx, b, "under", AUI_BTN_PRIMARY, 0);
+        aui_end(ctx);
+        CHECK(!ctx->menu_open && !got, "a click outside closes the menu and is not a click on the button under it");
+    }
+    /* near the bottom-right corner it opens up and to the left of the pointer, 6 units in */
+    menu_open_at(ctx, 800, 600, 790, 590);
+    menu_frame(ctx);
+    box = ctx->menu_box;
+    CHECK(box.x + box.w == 790 && box.y + box.h == 590, "flipped at the corner (%.0f, %.0f)", (double)box.x, (double)box.y);
+    aui_in_focus(ctx, 0);
+    CHECK(!ctx->menu_open && !ctx->menu_request, "losing the window's focus closes the menu");
+    aui_in_focus(ctx, 1);
+    /* a window too short to flip into: pushed inwards, 6 units from the edges */
+    menu_open_at(ctx, 400, 200, 395, 100);
+    aui_begin(ctx, 400, 200, 1.0f, T += 0.016);
+    aui_end(ctx);
+    box = ctx->menu_box;
+    CHECK(box.x >= 6 && box.y >= 6 && box.x + box.w <= 394 && box.y + box.h <= 194, "kept inside a small window (%.0f, %.0f, %.0f, %.0f)",
+          (double)box.x, (double)box.y, (double)box.w, (double)box.h);
+    /* a menu asked for and lost before it opened does not open later */
+    aui_in_mouse_move(ctx, 100, 100);
+    begin(ctx);
+    aui_popup_menu(ctx, MENU5, 5);
+    aui_in_focus(ctx, 0);
+    aui_end(ctx);
+    aui_in_focus(ctx, 1);
+    menu_frame(ctx);
+    CHECK(!ctx->menu_open, "a menu asked for while the focus went away stays closed");
+    /* modal: typing while it is open reaches no text field */
+    {
+        char text[16] = "";
+        aui_input_state st;
+        aui_rect r = {10, 300, 200, 30};
+        memset(&st, 0, sizeof st);
+        st.buf = text;
+        st.cap = sizeof text;
+        click(ctx, AUI_MOUSE_LEFT, 50, 315);
+        begin(ctx);
+        aui_input(ctx, r, &st, NULL);
+        aui_end(ctx);
+        aui_in_mouse_button(ctx, AUI_MOUSE_LEFT, 0);
+        begin(ctx); /* the field keeps the focus; a menu opens over it */
+        aui_input(ctx, r, &st, NULL);
+        aui_popup_menu(ctx, MENU5, 5);
+        aui_end(ctx);
+        aui_in_text(ctx, "A");
+        key(ctx, AUI_KEY_BACKSPACE);
+        begin(ctx);
+        aui_input(ctx, r, &st, NULL);
+        aui_end(ctx);
+        CHECK(st.len == 0 && ctx->menu_open && ctx->focus, "keys and text go to the open menu, not to the focused field");
+        key(ctx, AUI_KEY_ESCAPE);
+        begin(ctx);
+        aui_input(ctx, r, &st, NULL);
+        aui_end(ctx);
+        aui_in_text(ctx, "A");
+        begin(ctx);
+        aui_input(ctx, r, &st, NULL);
+        aui_end(ctx);
+        CHECK(st.len == 1 && !ctx->menu_open, "the menu closed, the field types again");
+    }
+}
+
+static void window_frame(aui_ctx *ctx, int w, int h, float s, int *clicked) {
+    aui_rect bar, rest, btn;
+    int c;
+    aui_begin(ctx, w, h, s, T += 0.016);
+    bar.x = 0;
+    bar.y = 0;
+    bar.w = (float)w / s;
+    bar.h = 52;
+    aui_window_drag_rect(ctx, bar);
+    rest = bar;
+    aui_window_controls(ctx, &rest);
+    btn.x = 100;
+    btn.y = 10;
+    btn.w = 80;
+    btn.h = 32;
+    c = aui_button(ctx, btn, "in-bar", AUI_BTN_SECONDARY, 0);
+    if (clicked) *clicked = c;
+    aui_end(ctx);
+}
+
+static int win_click(aui_ctx *ctx, float x, float y) { /* a click on a window control; the action asked for */
+    aui_in_mouse_move(ctx, x, y);
+    aui_in_mouse_button(ctx, AUI_MOUSE_LEFT, 1);
+    window_frame(ctx, 800, 600, 1.0f, NULL);
+    aui_in_mouse_button(ctx, AUI_MOUSE_LEFT, 0);
+    window_frame(ctx, 800, 600, 1.0f, NULL);
+    return aui_ctx_take_window_action(ctx);
+}
+
+static int edge_rects(aui_ctx *ctx, int w, int h) { /* the 1-pixel border strips in the display list */
+    uint32_t i;
+    int n = 0;
+    for (i = 0; i < ctx->cl.count; i++) {
+        const aui_cmd_rect *r = &ctx->cl.cmds[i].u.rect;
+        if (ctx->cl.cmds[i].type != AUI_CMD_RECT) continue;
+        n += (r->h == 1 && r->w == (float)w && (r->y == 0 || r->y == (float)(h - 1))) ||
+             (r->w == 1 && r->h == (float)(h - 2) && (r->x == 0 || r->x == (float)(w - 1)));
+    }
+    return n;
+}
+
+static void test_window(aui_ctx *ctx) {
+    static const struct { float x, y; int hit; const char *what; } cases[] = {
+        {2, 300, AUI_HIT_LEFT, "left edge"},          {797, 300, AUI_HIT_RIGHT, "right edge"},
+        {400, 598, AUI_HIT_BOTTOM, "bottom edge"},    {300, 5, AUI_HIT_TOP, "top edge over the title bar"},
+        {2, 2, AUI_HIT_TOPLEFT, "top-left corner"},    {797, 8, AUI_HIT_TOPRIGHT, "top-right corner, 10 units"},
+        {8, 597, AUI_HIT_BOTTOMLEFT, "bottom-left"},   {791, 591, AUI_HIT_BOTTOMRIGHT, "bottom-right, 10 units"},
+        {300, 7, AUI_HIT_CAPTION, "title bar"},        {9, 26, AUI_HIT_CAPTION, "title bar beside the edge"},
+        {140, 26, AUI_HIT_CLIENT, "a button in the title bar"},
+        {779, 26, AUI_HIT_CLIENT, "the close button"}, {779, 3, AUI_HIT_TOP, "4 units of top edge over the close button"},
+        {779, 5, AUI_HIT_CLIENT, "the close button below those 4 units"},
+        {300, 100, AUI_HIT_CLIENT, "the page"},        {9, 300, AUI_HIT_CLIENT, "just inside the left edge"}};
+    int k, clicked = 0;
+    ctx->decorated = 0;
+    ctx->maximized = 0;
+    window_frame(ctx, 800, 600, 1.0f, NULL);
+    for (k = 0; k < (int)(sizeof cases / sizeof cases[0]); k++) {
+        int hit = aui_window_hit(ctx, cases[k].x, cases[k].y);
+        CHECK(hit == cases[k].hit, "window hit: %s (%.0f, %.0f) is %d, want %d", cases[k].what, (double)cases[k].x, (double)cases[k].y,
+              hit, cases[k].hit);
+    }
+    CHECK(edge_rects(ctx, 800, 600) == 4, "a 1-pixel border on all four sides");
+    /* maximized: no edges, no border; the title bar reaches the screen's top */
+    ctx->maximized = 1;
+    window_frame(ctx, 800, 600, 1.0f, NULL);
+    CHECK(aui_window_hit(ctx, 2, 300) == AUI_HIT_CLIENT && aui_window_hit(ctx, 400, 1) == AUI_HIT_CAPTION &&
+              aui_window_hit(ctx, 797, 1) == AUI_HIT_CLIENT, "maximized: no resize edges, the close button in the corner");
+    CHECK(edge_rects(ctx, 800, 600) == 0, "maximized: no border");
+    CHECK(win_click(ctx, 800 - 63, 26) == AUI_WIN_RESTORE, "maximized: the middle button restores");
+    ctx->maximized = 0;
+    /* a system frame: no edges, no border */
+    ctx->decorated = 1;
+    window_frame(ctx, 800, 600, 1.0f, NULL);
+    CHECK(aui_window_hit(ctx, 2, 300) == AUI_HIT_CLIENT && edge_rects(ctx, 800, 600) == 0, "decorated: no edges, no border");
+    ctx->decorated = 0;
+    /* the regions scale with the window: 6 units are 12 pixels at 200 % */
+    window_frame(ctx, 1600, 1200, 2.0f, NULL);
+    CHECK(aui_window_hit(ctx, 10, 600) == AUI_HIT_LEFT && aui_window_hit(ctx, 13, 600) == AUI_HIT_CLIENT &&
+              aui_window_hit(ctx, 600, 26) == AUI_HIT_CAPTION && aui_window_hit(ctx, 280, 52) == AUI_HIT_CLIENT,
+          "hit regions at 200 %%");
+    window_frame(ctx, 800, 600, 1.0f, NULL);
+    /* an open menu takes every point */
+    menu_open_at(ctx, 800, 600, 400, 300);
+    CHECK(aui_window_hit(ctx, 2, 300) == AUI_HIT_CLIENT && aui_window_hit(ctx, 300, 26) == AUI_HIT_CLIENT, "an open menu: client everywhere");
+    key(ctx, AUI_KEY_ESCAPE);
+    window_frame(ctx, 800, 600, 1.0f, NULL);
+    /* the buttons */
+    CHECK(win_click(ctx, 800 - 105, 26) == AUI_WIN_MINIMIZE, "minimize");
+    CHECK(win_click(ctx, 800 - 63, 26) == AUI_WIN_MAXIMIZE, "maximize");
+    CHECK(win_click(ctx, 800 - 21, 26) == AUI_WIN_CLOSE, "close");
+    aui_in_mouse_move(ctx, 800 - 21, 26); /* pressed on close, released elsewhere: nothing */
+    aui_in_mouse_button(ctx, AUI_MOUSE_LEFT, 1);
+    window_frame(ctx, 800, 600, 1.0f, NULL);
+    aui_in_mouse_move(ctx, 400, 300);
+    aui_in_mouse_button(ctx, AUI_MOUSE_LEFT, 0);
+    window_frame(ctx, 800, 600, 1.0f, NULL);
+    CHECK(aui_ctx_take_window_action(ctx) == AUI_WIN_NONE, "a press on close released elsewhere does nothing");
+    aui_in_mouse_move(ctx, 140, 26); /* the application's button in the title bar still clicks */
+    aui_in_mouse_button(ctx, AUI_MOUSE_LEFT, 1);
+    window_frame(ctx, 800, 600, 1.0f, NULL);
+    aui_in_mouse_button(ctx, AUI_MOUSE_LEFT, 0);
+    window_frame(ctx, 800, 600, 1.0f, &clicked);
+    CHECK(clicked, "a button in the title bar is clicked as usual");
+    aui_in_mouse_leave(ctx);
+    window_frame(ctx, 800, 600, 1.0f, NULL);
+}
+
+/* the image command's every byte is defined: two frames of the same image hash the same */
+static void test_image_hash(void) {
+    static uint8_t px[8 * 8 * 4];
+    aui_cmd_list a, b;
+    aui_cmd_image im;
+    aui_damage *d = aui_damage_create();
+    aui_irect out[8];
+    uint64_t h1;
+    int pass;
+    CHECK(sizeof(aui_cmd_image) == offsetof(aui_cmd_image, reserved2) + sizeof(uint32_t), "aui_cmd_image has no tail padding");
+    aui_cmd_init(&a);
+    aui_cmd_init(&b);
+    for (pass = 0; pass < 2; pass++) {
+        memset(&im, pass ? 0x00 : 0xA5, sizeof im); /* garbage in whatever the fields below leave */
+        im.x = 4;
+        im.y = 4;
+        im.w = im.h = 16;
+        im.sx = im.sy = 0;
+        im.sw = im.sh = 8;
+        im.pixels = px;
+        im.img_w = im.img_h = 8;
+        im.stride = 32;
+        im.gen = 7;
+        im.radius = 0;
+        im.tint = 0xFFFFFFFFu;
+        im.filter = AUI_FILTER_NEAREST;
+        im.flags = 0;
+        aui_cmd_add_image(pass ? &b : &a, &im);
+    }
+    CHECK(!memcmp(&a.cmds[0], &b.cmds[0], sizeof(aui_cmd)), "image commands are byte-identical whatever the reserved fields held");
+    aui_damage_compute(d, &a, 64, 64, out, 8);
+    h1 = aui_damage_frame_hash(d);
+    CHECK(aui_damage_compute(d, &b, 64, 64, out, 8) == 0 && aui_damage_frame_hash(d) == h1, "the same image two frames: nothing dirty");
+    aui_cmd_free(&a);
+    aui_cmd_free(&b);
+    aui_damage_destroy(d);
 }
 
 static void test_atlas(void) {
@@ -1257,7 +1602,10 @@ int main(int argc, char **argv) {
     test_input(ctx);
     test_imageview(ctx);
     test_menu_focus(ctx);
+    test_menu(ctx);
+    test_window(ctx);
     aui_destroy(ctx);
+    test_image_hash();
     free(f.p);
     test_system_fonts();
 #if defined(__linux__)
@@ -1333,9 +1681,17 @@ static void test_x11(void) {
         memset(ev, 0, sizeof ev);
         ev[0] = 4; /* ButtonPress */
         ev[1] = 5; /* wheel down */
+        ev[20] = 0x2C; ev[21] = 0x01; ev[22] = 0xFE; ev[23] = 0xFF; /* root (300, -2): a window partly off screen */
         ev[24] = 100; ev[25] = 0; ev[26] = 50; ev[27] = 0;
         ev[28] = 1; /* Shift */
         CHECK(aui_x11_decode_event(ev, &e) == 4 && e.detail == 5 && e.x == 100 && e.y == 50 && (e.state & 1), "ButtonPress decoded");
+        CHECK(e.root_x == 300 && e.root_y == -2, "root position decoded, signed (%d, %d)", e.root_x, e.root_y);
+        memset(ev, 0, sizeof ev);
+        ev[0] = 28; /* PropertyNotify */
+        ev[4] = 0x05; ev[5] = 0x00; ev[6] = 0x40; ev[7] = 0x00; /* window 0x400005 */
+        ev[8] = 0xD2; ev[9] = 0x00;                         /* atom 210 */
+        ev[16] = 1;                                         /* Deleted */
+        CHECK(aui_x11_decode_event(ev, &e) == 28 && e.window == 0x400005 && e.atom == 210 && e.state == 1, "PropertyNotify decoded");
         ev[0] = 22; /* ConfigureNotify */
         ev[20] = 0x80; ev[21] = 0x07; ev[22] = 0x38; ev[23] = 0x04;
         CHECK(aui_x11_decode_event(ev, &e) == 22 && e.width == 1920 && e.height == 1080, "ConfigureNotify decoded");

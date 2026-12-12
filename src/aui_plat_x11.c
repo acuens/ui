@@ -8,6 +8,12 @@
  * InternAtom, ChangeProperty (_NET_WM_NAME in UTF-8, WM_PROTOCOLS / WM_DELETE_WINDOW),
  * GetKeyboardMapping, GetProperty (Xft.dpi), the cursor font, CLIPBOARD both ways and XDND
  * drops. No _GNU_SOURCE: glibc 2.38+ would redirect symbols past GLIBC_2.34.
+ *
+ * Without decorations (the default) _MOTIF_WM_HINTS asks the window manager for no frame;
+ * the UI draws it, and a left press on its title bar, edges or corners (aui_window_hit)
+ * hands the move or resize to the window manager with _NET_WM_MOVERESIZE (EWMH), so that it
+ * stays the window manager's own. Maximize and restore go through _NET_WM_STATE, minimize
+ * through WM_CHANGE_STATE (ICCCM).
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -294,9 +300,17 @@ int aui_x11_decode_event(const uint8_t *ev, aui_x11_event *e) {
     case 2: case 3: case 4: case 5: case 6: case 7: case 8: /* key, button, motion, crossing */
         e->time = r32(ev + 4);
         e->window = r32(ev + 12);
+        e->root_x = (int16_t)r16(ev + 20);
+        e->root_y = (int16_t)r16(ev + 22);
         e->x = (int16_t)r16(ev + 24);
         e->y = (int16_t)r16(ev + 26);
         e->state = r16(ev + 28);
+        break;
+    case 28: /* PropertyNotify */
+        e->window = r32(ev + 4);
+        e->atom = r32(ev + 8);
+        e->time = r32(ev + 12);
+        e->state = ev[16];
         break;
     case 9: case 10: e->window = r32(ev + 4); break;
     case 12:
@@ -384,11 +398,28 @@ int aui_x11_keysym_key(uint32_t ks) {
 
 enum { A_WM_PROTOCOLS, A_WM_DELETE_WINDOW, A_NET_WM_NAME, A_UTF8_STRING, A_CLIPBOARD, A_TARGETS, A_AUI_SEL,
        A_XDND_AWARE, A_XDND_ENTER, A_XDND_POSITION, A_XDND_STATUS, A_XDND_DROP, A_XDND_FINISHED, A_XDND_SELECTION,
-       A_XDND_ACTION_COPY, A_URI_LIST, A_RESOURCE_MANAGER, A_WM_CLASS, A_INCR, A_COUNT };
+       A_XDND_ACTION_COPY, A_URI_LIST, A_RESOURCE_MANAGER, A_WM_CLASS, A_INCR, A_MOTIF_WM_HINTS, A_NET_WM_MOVERESIZE,
+       A_NET_WM_STATE, A_NET_WM_STATE_MAXIMIZED_HORZ, A_NET_WM_STATE_MAXIMIZED_VERT, A_WM_CHANGE_STATE, A_COUNT };
 static const char *const ATOM_NAMES[A_COUNT] = {
     "WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_WM_NAME", "UTF8_STRING", "CLIPBOARD", "TARGETS", "AUI_SELECTION",
     "XdndAware", "XdndEnter", "XdndPosition", "XdndStatus", "XdndDrop", "XdndFinished", "XdndSelection",
-    "XdndActionCopy", "text/uri-list", "RESOURCE_MANAGER", "WM_CLASS", "INCR"};
+    "XdndActionCopy", "text/uri-list", "RESOURCE_MANAGER", "WM_CLASS", "INCR", "_MOTIF_WM_HINTS", "_NET_WM_MOVERESIZE",
+    "_NET_WM_STATE", "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_MAXIMIZED_VERT", "WM_CHANGE_STATE"};
+
+/* cursor font glyphs: the AUI_CURSOR_* shapes, then the corners the window edges need */
+enum { CUR_BOTTOM_LEFT = AUI_CURSOR_NWSE + 1, CUR_BOTTOM_RIGHT, CUR_COUNT };
+static const uint16_t CURSOR_GLYPHS[CUR_COUNT] = {
+    68,  /* left_ptr */
+    152, /* xterm */
+    108, /* sb_h_double_arrow */
+    60,  /* hand2 */
+    52,  /* fleur */
+    116, /* sb_v_double_arrow */
+    136, /* top_right_corner (NESW) */
+    134, /* top_left_corner (NWSE) */
+    12,  /* bottom_left_corner */
+    14   /* bottom_right_corner */
+};
 
 #define EVQ 512
 typedef struct x11 {
@@ -404,8 +435,12 @@ typedef struct x11 {
     int depth, min_kc, max_kc, ks_per_kc;
     uint32_t *keymap;
     uint32_t atom[A_COUNT];
-    uint32_t cursors[8];
+    uint32_t cursors[CUR_COUNT];
     int cursor;
+    int edge_cursor;                 /* the pointer is on a window edge: its shape, else -1 */
+    int caption_armed;               /* the last press was on the title bar, at: */
+    uint32_t caption_time;           /* its server time */
+    int caption_x, caption_y;
     int w, h;
     uint8_t *fb;
     float scale;
@@ -518,10 +553,18 @@ static uint32_t intern(x11 *x, const char *name) {
     return a;
 }
 
+/* -1 without sending anything when the request would not fit: its 16-bit length would wrap
+ * (or pass the server's maximum) and every request after it would be read out of step */
 static int change_property(x11 *x, uint32_t win, uint32_t prop, uint32_t type, int format, const void *data, uint32_t n) {
-    uint32_t bytes = n * (uint32_t)format / 8, total = 24 + pad4(bytes);
-    uint8_t *req = calloc(1, total);
+    uint32_t bytes, total;
+    uint8_t *req;
     int r;
+    if (format != 8 && format != 16 && format != 32) return -1;
+    if (n > (0xFFFFu * 4u) / (uint32_t)(format / 8)) return -1;
+    bytes = n * (uint32_t)format / 8;
+    total = 24 + pad4(bytes);
+    if (total / 4 > 0xFFFF || (x->max_req != 0 && total / 4 > x->max_req)) return -1;
+    req = calloc(1, total);
     if (!req) return -1;
     req[0] = 18;
     req[1] = 0; /* Replace */
@@ -697,6 +740,10 @@ static int connect_display(x11 *x, const char *display) {
         x->max_req = r16(s + 26);
         x->min_kc = s[34];
         x->max_kc = s[35];
+        if (x->max_req < 64) { /* the core protocol guarantees 4096; less would underflow the image slicing */
+            fprintf(stderr, "aui: the X server's maximum request length %u is too small\n", (unsigned)x->max_req);
+            return -1;
+        }
         if (s[30] != 0) {
             fprintf(stderr, "aui: the X server wants MSB-first images; not supported\n");
             return -1;
@@ -748,9 +795,9 @@ static int connect_display(x11 *x, const char *display) {
 /* ------------------------------------------------------------------ window */
 
 static void set_cursor(x11 *x, int shape) {
-    static const uint16_t glyphs[] = {68, 152, 108, 60, 52}; /* left_ptr, xterm, sb_h_double_arrow, hand2, fleur */
+    const uint16_t *glyphs = CURSOR_GLYPHS;
     uint8_t req[32];
-    if (shape < 0 || shape > 4 || shape == x->cursor) return;
+    if (shape < 0 || shape >= CUR_COUNT || shape == x->cursor) return;
     if (!x->font) {
         x->font = new_id(x);
         memset(req, 0, sizeof req);
@@ -786,9 +833,10 @@ static void set_cursor(x11 *x, int shape) {
     x->cursor = shape;
 }
 
-static int create_window(x11 *x, const char *title, int w, int h) {
+static int create_window(x11 *x, const char *title, int w, int h, int decorated) {
     uint8_t req[64];
     uint32_t protocols[1], aware = 5;
+    static const uint32_t no_frame[5] = {2, 0, 0, 0, 0}; /* MWM_HINTS_DECORATIONS, decorations none */
     static const char wm_class[] = "aui_demo\0AcuensUI";
     x->win = new_id(x);
     memset(req, 0, sizeof req);
@@ -822,6 +870,7 @@ static int create_window(x11 *x, const char *title, int w, int h) {
     protocols[0] = x->atom[A_WM_DELETE_WINDOW];
     change_property(x, x->win, x->atom[A_WM_PROTOCOLS], 4 /* ATOM */, 32, protocols, 1);
     change_property(x, x->win, x->atom[A_XDND_AWARE], 4, 32, &aware, 1);
+    if (!decorated) change_property(x, x->win, x->atom[A_MOTIF_WM_HINTS], x->atom[A_MOTIF_WM_HINTS], 32, no_frame, 5);
     memset(req, 0, sizeof req);
     req[0] = 8; /* MapWindow */
     w16(req + 2, 2);
@@ -875,11 +924,13 @@ static int resize(x11 *x, int w, int h) {
     return 0;
 }
 
+static void window_action(x11 *x, int action);
+
 static void frame(x11 *x) {
     aui_target t;
     aui_irect rects[AUI_MAX_DIRTY], all;
     int n;
-    aui_begin(x->ctx, x->w, x->h, x->scale, aui_time()); /* popup menus: drawn by the UI here */
+    aui_begin(x->ctx, x->w, x->h, x->scale, aui_time());
     if (x->app->frame) x->app->frame(x->ctx, x->app->user);
     aui_end(x->ctx);
     t.pixels = x->fb;
@@ -897,22 +948,119 @@ static void frame(x11 *x) {
     } else if (n) {
         present(x, rects, n);
     }
-    set_cursor(x, aui_cursor(x->ctx));
+    set_cursor(x, x->edge_cursor >= 0 ? x->edge_cursor : aui_cursor(x->ctx));
     x->frames++;
+    window_action(x, aui_ctx_take_window_action(x->ctx));
     if (aui_quit_requested(x->ctx) || (x->app->exit_after_frames > 0 && x->frames >= x->app->exit_after_frames)) x->quit = 1;
 }
 
 /* ------------------------------------------------------------------ clipboard and drops */
 
-static void send_event(x11 *x, uint32_t dest, const uint8_t ev[32]) {
+static void send_event(x11 *x, uint32_t dest, uint32_t mask, const uint8_t ev[32]) {
     uint8_t req[44];
     memset(req, 0, sizeof req);
     req[0] = 25;
     w16(req + 2, 11);
     w32(req + 4, dest);
-    w32(req + 8, 0);
+    w32(req + 8, mask);
     memcpy(req + 12, ev, 32);
     request(x, req, 44);
+}
+
+/* a 32-bit ClientMessage about our window to the root, where the window manager listens
+ * (SubstructureRedirect | SubstructureNotify), as EWMH and ICCCM ask */
+static void wm_message(x11 *x, uint32_t type, uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3, uint32_t d4) {
+    uint8_t ev[32];
+    memset(ev, 0, sizeof ev);
+    ev[0] = 33;
+    ev[1] = 32;
+    w32(ev + 4, x->win);
+    w32(ev + 8, type);
+    w32(ev + 12, d0);
+    w32(ev + 16, d1);
+    w32(ev + 20, d2);
+    w32(ev + 24, d3);
+    w32(ev + 28, d4);
+    send_event(x, x->root, 0x180000, ev);
+}
+
+static void set_maximized(x11 *x, int on) {
+    wm_message(x, x->atom[A_NET_WM_STATE], on ? 1 : 0 /* _NET_WM_STATE_ADD / REMOVE */, x->atom[A_NET_WM_STATE_MAXIMIZED_HORZ],
+               x->atom[A_NET_WM_STATE_MAXIMIZED_VERT], 1 /* a normal application */, 0);
+    x->ctx->maximized = on;
+}
+
+/* the window manager moves (direction 8) or resizes the window from where the button went
+ * down; the implicit grab of the press must be released first */
+static void wm_move_resize(x11 *x, int root_x, int root_y, int direction) {
+    uint8_t req[8];
+    memset(req, 0, sizeof req);
+    req[0] = 27; /* UngrabPointer */
+    w16(req + 2, 2);
+    w32(req + 4, 0); /* CurrentTime */
+    request(x, req, 8);
+    wm_message(x, x->atom[A_NET_WM_MOVERESIZE], (uint32_t)root_x, (uint32_t)root_y, (uint32_t)direction, 1 /* left button */,
+               1 /* a normal application */);
+}
+
+/* the EWMH direction of a window edge or corner (8: move) and the cursor that shows it */
+static int edge_direction(int hit) {
+    switch (hit) {
+    case AUI_HIT_TOPLEFT: return 0;
+    case AUI_HIT_TOP: return 1;
+    case AUI_HIT_TOPRIGHT: return 2;
+    case AUI_HIT_RIGHT: return 3;
+    case AUI_HIT_BOTTOMRIGHT: return 4;
+    case AUI_HIT_BOTTOM: return 5;
+    case AUI_HIT_BOTTOMLEFT: return 6;
+    case AUI_HIT_LEFT: return 7;
+    case AUI_HIT_CAPTION: return 8;
+    default: return -1;
+    }
+}
+
+/* the UI's own title bar buttons */
+static void window_action(x11 *x, int action) {
+    switch (action) {
+    case AUI_WIN_MINIMIZE: wm_message(x, x->atom[A_WM_CHANGE_STATE], 3 /* IconicState */, 0, 0, 0, 0); break;
+    case AUI_WIN_MAXIMIZE: set_maximized(x, 1); break;
+    case AUI_WIN_RESTORE: set_maximized(x, 0); break;
+    case AUI_WIN_CLOSE: x->quit = 1; break;
+    default: break;
+    }
+}
+
+/* the window manager's word on maximization: _NET_WM_STATE holds both maximized atoms */
+static void read_wm_state(x11 *x) {
+    size_t n = 0, i;
+    int horz = 0, vert = 0;
+    char *v = get_property(x, x->win, x->atom[A_NET_WM_STATE], 0, NULL, &n);
+    if (!v) {
+        x->ctx->maximized = 0;
+        return;
+    }
+    for (i = 0; i + 4 <= n; i += 4) {
+        uint32_t a = r32((const uint8_t *)v + i);
+        horz |= a == x->atom[A_NET_WM_STATE_MAXIMIZED_HORZ];
+        vert |= a == x->atom[A_NET_WM_STATE_MAXIMIZED_VERT];
+    }
+    free(v);
+    if (x->ctx->maximized != (horz && vert)) {
+        x->ctx->maximized = horz && vert;
+        x->need_frame = 1;
+    }
+}
+
+static int edge_cursor(int hit) {
+    switch (hit) {
+    case AUI_HIT_LEFT: case AUI_HIT_RIGHT: return AUI_CURSOR_HRESIZE;
+    case AUI_HIT_TOP: case AUI_HIT_BOTTOM: return AUI_CURSOR_VRESIZE;
+    case AUI_HIT_TOPLEFT: return AUI_CURSOR_NWSE;
+    case AUI_HIT_TOPRIGHT: return AUI_CURSOR_NESW;
+    case AUI_HIT_BOTTOMLEFT: return CUR_BOTTOM_LEFT;
+    case AUI_HIT_BOTTOMRIGHT: return CUR_BOTTOM_RIGHT;
+    default: return -1;
+    }
 }
 
 static void clip_set(void *p, const char *utf8) {
@@ -990,9 +1138,10 @@ static void selection_request(x11 *x, const aui_x11_event *e) {
         t[0] = x->atom[A_TARGETS];
         t[1] = x->atom[A_UTF8_STRING];
         t[2] = 31; /* STRING */
-        change_property(x, e->requestor, prop, 4, 32, t, 3);
+        if (change_property(x, e->requestor, prop, 4, 32, t, 3)) prop = 0;
     } else if (x->clip && (e->target == x->atom[A_UTF8_STRING] || e->target == 31)) {
-        change_property(x, e->requestor, prop, e->target, 8, x->clip, (uint32_t)strlen(x->clip));
+        /* text longer than one request (INCR is not spoken): refused rather than cut */
+        if (change_property(x, e->requestor, prop, e->target, 8, x->clip, (uint32_t)strlen(x->clip))) prop = 0;
     } else {
         prop = 0; /* refused */
     }
@@ -1003,7 +1152,7 @@ static void selection_request(x11 *x, const aui_x11_event *e) {
     w32(ev + 12, e->selection);
     w32(ev + 16, e->target);
     w32(ev + 20, prop);
-    send_event(x, e->requestor, ev);
+    send_event(x, e->requestor, 0, ev);
 }
 
 static int hexval(int c) {
@@ -1058,7 +1207,7 @@ static void xdnd_drop(x11 *x, uint32_t source, uint32_t time) {
     w32(ev + 12, x->win);
     w32(ev + 16, k ? 1 : 0);
     w32(ev + 20, k ? x->atom[A_XDND_ACTION_COPY] : 0);
-    send_event(x, source, ev);
+    send_event(x, source, 0, ev);
 }
 
 /* ------------------------------------------------------------------ events */
@@ -1083,10 +1232,28 @@ static void handle(x11 *x, const uint8_t *m) {
         x->need_frame = 1;
         break;
     }
-    case 4: case 5: /* ButtonPress, ButtonRelease */
+    case 4: case 5: { /* ButtonPress, ButtonRelease */
+        int hit = t == 4 && e.detail == 1 ? aui_window_hit(ctx, (float)e.x, (float)e.y) : AUI_HIT_CLIENT;
         x->last_time = e.time;
-        aui_in_mouse_move(ctx, (float)e.x, (float)e.y);
         ctx->mods = mods_of(e.state);
+        if (hit != AUI_HIT_CLIENT) {
+            /* the title bar, an edge or a corner: the window manager moves or resizes; a
+             * second press on the title bar within 400 ms maximizes or restores */
+            if (hit == AUI_HIT_CAPTION && x->caption_armed && e.time - x->caption_time < 400u &&
+                abs(e.x - x->caption_x) < 5 && abs(e.y - x->caption_y) < 5) {
+                x->caption_armed = 0;
+                set_maximized(x, !ctx->maximized);
+            } else {
+                x->caption_armed = hit == AUI_HIT_CAPTION;
+                x->caption_time = e.time;
+                x->caption_x = e.x;
+                x->caption_y = e.y;
+                wm_move_resize(x, e.root_x, e.root_y, edge_direction(hit));
+            }
+            x->need_frame = 1;
+            break;
+        }
+        aui_in_mouse_move(ctx, (float)e.x, (float)e.y);
         if (e.detail >= 1 && e.detail <= 3) {
             aui_in_mouse_button(ctx, e.detail == 1 ? AUI_MOUSE_LEFT : e.detail == 3 ? AUI_MOUSE_RIGHT : AUI_MOUSE_MIDDLE, t == 4);
         } else if (t == 4 && e.detail >= 4 && e.detail <= 7) {
@@ -1094,8 +1261,17 @@ static void handle(x11 *x, const uint8_t *m) {
         }
         x->need_frame = 1;
         break;
-    case 6: aui_in_mouse_move(ctx, (float)e.x, (float)e.y); x->need_frame = 1; break;
-    case 8: aui_in_mouse_leave(ctx); x->need_frame = 1; break;
+    }
+    case 6: { /* MotionNotify: on an edge or a corner its resize cursor, and no widget hovered */
+        int held = ctx->down[0] | ctx->down[1] | ctx->down[2];
+        x->edge_cursor = held ? -1 : edge_cursor(aui_window_hit(ctx, (float)e.x, (float)e.y));
+        if (x->edge_cursor >= 0) aui_in_mouse_leave(ctx);
+        else aui_in_mouse_move(ctx, (float)e.x, (float)e.y);
+        x->need_frame = 1;
+        break;
+    }
+    case 8: x->edge_cursor = -1; aui_in_mouse_leave(ctx); x->need_frame = 1; break;
+    case 28: if (e.window == x->win && e.atom == x->atom[A_NET_WM_STATE]) read_wm_state(x); break;
     case 9: case 10: aui_in_focus(ctx, t == 9); x->need_frame = 1; break;
     case 12: x->need_present = 1; x->need_frame = 1; break;
     case 19: x->mapped = 1; x->need_present = 1; x->need_frame = 1; break;
@@ -1115,7 +1291,7 @@ static void handle(x11 *x, const uint8_t *m) {
             w32(ev + 12, x->win);
             w32(ev + 16, 1); /* accept */
             w32(ev + 28, x->atom[A_XDND_ACTION_COPY]);
-            send_event(x, e.data[0], ev);
+            send_event(x, e.data[0], 0, ev);
         } else if (e.atom == x->atom[A_XDND_DROP]) {
             xdnd_drop(x, e.data[0], e.data[2]);
         }
@@ -1125,23 +1301,27 @@ static void handle(x11 *x, const uint8_t *m) {
     }
 }
 
+/* handles every event received, in order: the queue holds the ones a reply was waited for
+ * past (they came before what is still in the receive buffer), so it always goes first */
 static void pump(x11 *x) {
-    while (x->evq_n > 0) {
+    for (;;) {
         uint8_t m[32];
-        memcpy(m, x->evq[x->evq_head], 32);
-        x->evq_head = (x->evq_head + 1) % EVQ;
-        x->evq_n--;
-        handle(x, m);
-    }
-    while (x->in_len >= 32 && x->in_len >= message_len(x->in)) {
-        uint8_t m[32];
-        size_t len = message_len(x->in);
-        memcpy(m, x->in, 32);
-        consume(x, len);
-        if (m[0] == 0) {
-            if (getenv("AUI_X11_DEBUG")) fprintf(stderr, "aui x11: error %d (opcode %d)\n", m[1], m[10]);
-        } else if (m[0] != 1) {
+        if (x->evq_n > 0) {
+            memcpy(m, x->evq[x->evq_head], 32);
+            x->evq_head = (x->evq_head + 1) % EVQ;
+            x->evq_n--;
             handle(x, m);
+        } else if (x->in_len >= 32 && x->in_len >= message_len(x->in)) {
+            size_t len = message_len(x->in);
+            memcpy(m, x->in, 32);
+            consume(x, len);
+            if (m[0] == 0) {
+                if (getenv("AUI_X11_DEBUG")) fprintf(stderr, "aui x11: error %d (opcode %d)\n", m[1], m[10]);
+            } else if (m[0] != 1) {
+                handle(x, m);
+            }
+        } else {
+            break;
         }
     }
 }
@@ -1173,8 +1353,11 @@ int aui_run(aui_ctx *ctx, const aui_app *app) {
     memset(x, 0, sizeof *x);
     x->fd = -1;
     x->cursor = -1;
+    x->edge_cursor = -1;
     x->ctx = ctx;
     x->app = app;
+    ctx->decorated = app->decorated != 0;
+    ctx->maximized = 0;
     if (connect_display(x, getenv("DISPLAY"))) {
         if (x->fd >= 0) close(x->fd);
         free(x->in);
@@ -1189,18 +1372,18 @@ int aui_run(aui_ctx *ctx, const aui_app *app) {
     x->scale = dpi_scale(x);
     w = (int)((float)(app->width > 0 ? app->width : 1100) * x->scale);
     h = (int)((float)(app->height > 0 ? app->height : 720) * x->scale);
-    if (create_window(x, app->title ? app->title : "Acuens UI", w, h) || resize(x, w, h)) {
+    if (create_window(x, app->title ? app->title : "Acuens UI", w, h, app->decorated) || resize(x, w, h)) {
         rc = 1;
         goto done;
     }
     ctx->plat = x;
     ctx->clip_set = clip_set;
     ctx->clip_get = clip_get;
-    ctx->native_menus = 0;
     x->need_frame = 1;
     while (!x->quit) {
         double wait = aui_next_frame(ctx);
-        int timeout = x->need_frame ? 0 : wait < 0 ? -1 : (int)(wait * 1000.0 + 0.999);
+        /* no sleeping on the socket while queued events wait */
+        int timeout = x->need_frame || x->evq_n ? 0 : wait < 0 ? -1 : (int)(wait * 1000.0 + 0.999);
         int r = fill(x, timeout);
         if (r < 0) { /* the server went away */
             rc = 1;

@@ -17,10 +17,17 @@
 - **为工具而生的控件。** 顶栏与分段标签、按钮（主要、次要、轻量、危险；悬停、按下、禁用、键盘焦点框）、
   徽标、10 万行以上的虚拟表格（可排序表头、可拖拽列宽、树形行、平滑滚动、可拖拽滚动条、键盘导航、右键菜单）、
   单行文本框（按码位编辑 UTF-8、选区、剪贴板、输入法组合态，候选框贴在光标下方）、实时折线图、
-  图像视口（以指针为中心 10%–1600% 缩放、mip 层级、棋盘格底纹）、矢量图标、弹出菜单、文件拖放。
-- **极薄的平台壳，只用系统库。** Win32（Per-Monitor DPI v2、深色标题栏、输入法、`TrackPopupMenuEx`）；
-  Linux 用 C99 直接说 X11 线协议（程序只链接 `libc.so.6`，没有 libX11、没有 libm）；
-  macOS 用 Cocoa 与 CoreGraphics（Retina、`NSMenu`）。
+  图像视口（以指针为中心 10%–1600% 缩放、mip 层级、棋盘格底纹）、矢量图标、
+  弹出菜单（危险项与禁用项、右对齐的快捷键提示、键盘操作）、文件拖放。
+- **整个窗口都由 UI 自绘。** 三端都没有系统菜单，默认也没有系统窗框：弹出菜单、1 像素窗口外边框、
+  标题栏及其最小化、最大化、关闭按钮，全部用同样的五种原语绘制。应用标出自己的标题栏
+  （`aui_window_drag_rect`），平台壳通过 `aui_window_hit` 查询指针位置，因此拖动窗口、四边四角缩放、
+  双击最大化和贴边吸附仍由系统原生处理。设置 `aui_app.decorated = 1` 可恢复系统窗框。
+- **极薄的平台壳，只用系统库。** Win32（Per-Monitor DPI v2、`WS_OVERLAPPEDWINDOW` 配合
+  `WM_NCCALCSIZE` / `WM_NCHITTEST`、DWM 阴影与 Windows 11 圆角、输入法）；
+  Linux 用 C99 直接说 X11 线协议（`_MOTIF_WM_HINTS`、`_NET_WM_MOVERESIZE`、`_NET_WM_STATE`；
+  程序只链接 `libc.so.6`，没有 libX11、没有 libm）；macOS 用 Cocoa 与 CoreGraphics
+  （Retina、全尺寸内容视图上的透明标题栏、系统原生的窗口拖动）。
 - **Acuens 视觉。** 暖纸与墨黑两套主题；正文、界面与数字使用霞鹜文楷（等宽数字对齐），
   等宽字体只用于技术读数。
 
@@ -35,7 +42,7 @@
 ./build.sh audit        # 体积、依赖库、加固、源码规则、工作流、隐私
 ```
 
-需要 C99 编译器：Linux 与 macOS 上用 gcc 或 clang，Windows 上用 MSYS2 或 Git Bash 里的 MinGW-w64 gcc（UCRT）。
+需要 C99 编译器：Linux 与 macOS 上用 gcc 或 clang，Windows 上用 MSYS2 或 Git Bash 里的 MinGW-w64 gcc 或 clang（UCRT）。
 测试与审计需要 Python 3.8+（只用标准库）。`build.sh` 兼容 Bash 3.2（macOS）到 5.x。
 
 ## 演示程序
@@ -43,10 +50,10 @@
 `build/aui_demo` 是一个小于 256 KB 的单文件便携程序：
 
 - 不带参数：打开窗口，三个标签页——总览与表格（实时折线图、可过滤 10 万个进程的搜索框、树形表格、
-  右键菜单、拖放文件）、自研字体排版（11–32 px 字号、等宽数字、已找到的字体与图集）、图像视口；
-  另有主题开关，以及用红框标出重绘区域的开关；
-- `--snapshot 目录`：不开窗口渲染 4 张 PNG（`demo-light.png`、`demo-dark.png`、`demo-type.png`、
-  `demo-image.png`，逻辑 1280 × 800，1.5 倍）；
+  带危险项与快捷键提示的右键菜单、拖放文件）、自研字体排版（11–32 px 字号、等宽数字、已找到的字体与图集）、
+  图像视口；另有主题开关，以及用红框标出重绘区域的开关；顶栏就是窗口的标题栏，带有自绘的最小化、最大化、关闭按钮；
+- `--snapshot 目录`：不开窗口渲染 5 张 PNG（`demo-light.png`、`demo-dark.png`、`demo-type.png`、
+  `demo-image.png` 和表格右键菜单 `demo-menu.png`，逻辑 1280 × 800，1.5 倍）；
 - `--bench`：1920 × 1080 的 10 万行表格整帧、一次脏矩形刷新、1000 个不同汉字的冷光栅与图集贴图吞吐、
   SIMD 与标量参考实现的逐像素对比；
 - `--selftest`：内置自检；另有 `--font 文件`、`--mono 文件`、`--scale 倍数`、`--tab 序号`、`--dark`、`--frames 帧数`。
@@ -81,7 +88,8 @@ int main(int argc, char **argv) {
 ## 限制
 
 - 只支持 TrueType 轮廓（CFF 的 `.otf` 字体会被跳过），没有微调（hinting），没有字距与 OpenType 排版；文字从左到右。
-- Linux：只支持本机 X11 套接字（不支持 TCP 显示），没有 X 输入法（XIM），剪贴板不支持 `INCR` 分段传输；弹出菜单由 UI 自绘。
+- Linux：只支持本机 X11 套接字（不支持 TCP 显示），没有 X 输入法（XIM），剪贴板不支持 `INCR` 分段传输；
+  无边框窗口的拖动与缩放需要支持 EWMH `_NET_WM_MOVERESIZE` 的窗口管理器（常见的都支持）。
 - macOS：Apple Silicon 版本由 CI 测试；二进制为临时签名（ad-hoc），未经公证。
 
 ## 许可证

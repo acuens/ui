@@ -24,11 +24,20 @@ tools (a process manager, an image viewer, a reader).
   (sortable header, resizable columns, tree rows, smooth scrolling, draggable scroll bar,
   keyboard, context menu), a text field (UTF-8 by code point, selection, clipboard, IME
   composition with the candidate window at the caret), sparklines, an image viewport
-  (10 %–1600 % around the pointer, mip levels, checkerboard), vector icons, popup menus,
-  dropped files.
-- **Thin shells, system libraries only.** Win32 (Per-Monitor DPI v2, dark title bar, IME,
-  `TrackPopupMenuEx`); X11 spoken over its socket in C99 (the Linux program links
-  `libc.so.6` only, no libX11, no libm); Cocoa and CoreGraphics on macOS (Retina, `NSMenu`).
+  (10 %–1600 % around the pointer, mip levels, checkerboard), vector icons, popup menus
+  (danger and disabled items, right-aligned shortcut hints, keyboard), dropped files.
+- **The whole window is the UI's.** No system menu and, by default, no system frame: popup
+  menus, the 1-pixel window border, the title bar and its minimize, maximize and close
+  buttons are drawn with the same five primitives on every platform. The application marks
+  its title bar (`aui_window_drag_rect`) and the shells ask `aui_window_hit` what the
+  pointer is on, so that moving, resizing from every edge and corner, double-click to
+  maximize and snapping stay the system's own. `aui_app.decorated = 1` brings the system
+  frame back.
+- **Thin shells, system libraries only.** Win32 (Per-Monitor DPI v2, `WS_OVERLAPPEDWINDOW`
+  with `WM_NCCALCSIZE` / `WM_NCHITTEST`, the DWM shadow and Windows 11 rounded corners, IME);
+  X11 spoken over its socket in C99 (`_MOTIF_WM_HINTS`, `_NET_WM_MOVERESIZE`, `_NET_WM_STATE`;
+  the Linux program links `libc.so.6` only, no libX11, no libm); Cocoa and CoreGraphics on
+  macOS (Retina, a transparent title bar under a full-size view, the system's window drag).
 - **The Acuens look.** Warm paper and ink-black themes, LXGW WenKai for text and numbers
   (tabular digits), the monospace face only for technical readouts.
 
@@ -43,7 +52,7 @@ tools (a process manager, an image viewer, a reader).
 ./build.sh audit        # size, libraries, hardening, source rules, workflows, privacy
 ```
 
-A C99 compiler: gcc or clang on Linux and macOS, MinGW-w64 gcc (UCRT) on Windows from MSYS2
+A C99 compiler: gcc or clang on Linux and macOS, MinGW-w64 gcc or clang (UCRT) on Windows from MSYS2
 or Git Bash. Python 3.8+ (standard library only) for the tests and the audit. `build.sh`
 runs under Bash 3.2 (macOS) to 5.x.
 
@@ -52,11 +61,14 @@ runs under Bash 3.2 (macOS) to 5.x.
 `build/aui_demo` is one portable file under 256 KB:
 
 - no arguments: the window, with three tabs — overview and table (live sparklines, a
-  search field that filters 100,000 processes, the tree table, a context menu, dropped
-  files), typography (sizes 11 to 32 px, tabular digits, the fonts found and the atlas),
-  and the image viewport; a theme switch and a switch that frames the redrawn regions in red;
-- `--snapshot DIR`: four PNG files rendered without a window (`demo-light.png`,
-  `demo-dark.png`, `demo-type.png`, `demo-image.png`, 1280 × 800 at 1.5×);
+  search field that filters 100,000 processes, the tree table, a context menu with a
+  danger item and shortcut hints, dropped files), typography (sizes 11 to 32 px, tabular
+  digits, the fonts found and the atlas), and the image viewport; a theme switch and a
+  switch that frames the redrawn regions in red; the top bar is the window's title bar,
+  with the window's own minimize, maximize and close buttons;
+- `--snapshot DIR`: five PNG files rendered without a window (`demo-light.png`,
+  `demo-dark.png`, `demo-type.png`, `demo-image.png` and `demo-menu.png`, the table's
+  context menu, 1280 × 800 at 1.5×);
 - `--bench`: the 100,000-row table frame at 1920 × 1080, a dirty refresh, 1000 distinct
   Hanzi cold and from the atlas, SIMD against the scalar reference;
 - `--selftest`: built-in checks; also `--font FILE`, `--mono FILE`, `--scale S`,
@@ -94,7 +106,8 @@ Headless: `aui_begin`, your widgets, `aui_end`, then `aui_render` into any `aui_
 - TrueType outlines only (CFF `.otf` fonts are skipped), no hinting, no kerning or OpenType
   shaping; left-to-right text.
 - Linux: local X11 sockets only (no TCP displays), no X input method (XIM), no `INCR`
-  clipboard transfers; the popup menu is drawn by the UI.
+  clipboard transfers; moving and resizing the frameless window need a window manager
+  that speaks EWMH `_NET_WM_MOVERESIZE` (all the common ones do).
 - macOS: Apple silicon builds are tested by CI; the binary is ad-hoc signed, not notarized.
 
 ## License

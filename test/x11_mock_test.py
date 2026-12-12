@@ -8,11 +8,15 @@ MIT-MAGIC-COOKIE-1 of the connection setup, answers InternAtom, GetKeyboardMappi
 keeps the window's properties, and composes every PutImage into its own frame buffer. Its
 maximum request length is small (4096 units), so a frame only arrives cut into slices.
 
-Scenario: abstract socket ":N" with the right cookie; the first frame (warm paper page colour
-checked in the composed pixels); a click on the theme button (ink-black page colour); a click on
-the search field and a key; the wheel; a resize; WM_DELETE_WINDOW and a clean exit. Then a wrong
-cookie (refused, non-zero exit) and DISPLAY given as a socket path. With --xvfb, also a run against
-a real Xvfb ($XVFB_BIN or Xvfb on PATH) when one is found.
+Scenario: abstract socket ":N" with the right cookie; _MOTIF_WM_HINTS asking for no frame; the
+first frame (warm paper page colour and the UI's 1-pixel border checked in the composed pixels); a
+click on the theme button (ink-black page colour); a click on the search field and a key; the
+wheel; the table's context menu drawn by the UI (Escape, then a click on an item); the window's
+edges (resize cursors, _NET_WM_MOVERESIZE), its title bar (move, double click to maximize and
+restore through _NET_WM_STATE) and its minimize and maximize buttons; a resize; WM_DELETE_WINDOW
+and a clean exit. Then a wrong cookie (refused, non-zero exit), and DISPLAY given as a socket path,
+closed with the UI's own close button. With --xvfb, also a run against a real Xvfb ($XVFB_BIN or
+Xvfb on PATH) when one is found.
 """
 import argparse
 import os
@@ -30,8 +34,18 @@ import zlib
 checks = 0
 MAX_REQ = 4096           # 4-byte units: 16 KiB requests
 ROOT, CMAP, VISUAL = 0x2B, 0x20, 0x21
+WIN_X, WIN_Y = 150, 90   # where the window is on the root: events carry both positions
 LIGHT_PAGE = bytes([0xE5, 0xED, 0xF1])  # #f1ede5 as B, G, R
 DARK_PAGE = bytes([0x0E, 0x0D, 0x0B])   # #0b0d0e
+DARK_CANVAS = bytes([0x15, 0x13, 0x11])  # #111315
+LIGHT_BORDER = bytes([177, 188, 194])   # the UI's window border, focused, light theme
+DARK_BORDER = bytes([73, 71, 69])
+# the demo's layout at 100 %: the title bar is 52 units high, the window controls are three
+# 42-unit buttons at its right end, then a 9-unit separator, then (8 units in) the theme button
+TITLE_Y = 26
+THEME_DX, MIN_DX, MAX_DX, CLOSE_DX = 159, 105, 63, 21   # centres, from the right edge
+TABLE_ROW_Y = 66 + 128 + 12 + 34 + 10 + 32 + 2 * 28 + 14  # the table's third row, centre
+CURSOR_GLYPHS = {"sb_h_double_arrow": 108, "bottom_right_corner": 14}
 
 
 class Fail(Exception):
@@ -83,6 +97,9 @@ class FakeX:
         self.painted = 0          # pixels written since the last mark
         self.unknown = set()
         self.requests = 0
+        self.sent = []            # SendEvent: (destination, event mask, the 32-byte event)
+        self.ungrabs = 0
+        self.glyph_cursors = set()
 
     # ---- transport
     def recv(self, timeout):
@@ -135,7 +152,7 @@ class FakeX:
     # ---- events
     def ev_input(self, kind, detail, x, y, state=0):
         self.send(struct.pack("<BBHIIIIhhhhHBx", kind, detail, self.seq & 0xFFFF, int(time.time() * 1000) & 0xFFFFFFFF,
-                              ROOT, self.win, 0, x, y, x, y, state, 1))
+                              ROOT, self.win, 0, x + WIN_X, y + WIN_Y, x, y, state, 1))
 
     def motion(self, x, y):
         self.ev_input(6, 0, x, y)
@@ -145,9 +162,28 @@ class FakeX:
         self.ev_input(4, button, x, y)
         self.ev_input(5, button, x, y, 0x100 << (button - 1))
 
+    def press(self, x, y, button=1):
+        self.motion(x, y)
+        self.ev_input(4, button, x, y)
+
+    def release(self, x, y, button=1):
+        self.ev_input(5, button, x, y, 0x100 << (button - 1))
+
     def key(self, keycode, state=0):
         self.ev_input(2, keycode, 0, 0, state)
         self.ev_input(3, keycode, 0, 0, state)
+
+    def wm_messages(self, type_name, since=0):
+        """the 32-bit ClientMessages sent to the root, for the window manager, of a type"""
+        out = []
+        for dest, mask, ev in self.sent[since:]:
+            if ev[0] & 0x7F == 33 and dest == ROOT:
+                win, typ = struct.unpack("<II", ev[4:12])
+                if typ == self.atom(type_name):
+                    check(mask == 0x180000 and ev[1] == 32 and win == self.win,
+                          f"{type_name} to the root with SubstructureRedirect | SubstructureNotify, about our window")
+                    out.append(struct.unpack("<5I", ev[12:32]))
+        return out
 
     def expose(self):
         w, h = self.size
@@ -242,8 +278,15 @@ class FakeX:
                     o = (yy * W + x) * 4
                     self.fb[o:o + w * 4] = data[row * w * 4:(row + 1) * w * 4]
             self.painted += w * h
-        elif op in (2, 22, 24, 25, 45, 94, 12, 60, 54):
-            pass  # cursor, selections, SendEvent, fonts: nothing to answer
+        elif op == 25:  # SendEvent
+            dest, mask = struct.unpack("<II", r[4:12])
+            self.sent.append((dest, mask, bytes(r[12:44])))
+        elif op == 27:  # UngrabPointer
+            self.ungrabs += 1
+        elif op == 94:  # CreateGlyphCursor: the source glyph
+            self.glyph_cursors.add(struct.unpack("<H", r[16:18])[0])
+        elif op in (2, 22, 24, 45, 12, 60, 54):
+            pass  # cursor, selections, fonts: nothing to answer
         else:
             self.unknown.add(op)
 
@@ -315,6 +358,79 @@ def finish(proc, timeout=15):
     return proc.returncode, err.decode(errors="replace")
 
 
+def menu_and_window(x, W, H, report):
+    """the context menu drawn by the UI, and the window frame the UI draws (dark theme by now)"""
+    # a right click on the table's third row: the menu card at the pointer, then Escape
+    mx, my = 300, TABLE_ROW_Y
+    inside = (mx + 12, my + 2)  # the card's top padding
+    x.click(mx, my, 3)
+    x.run_until(lambda: x.pixel(*inside) == DARK_CANVAS, 20, "the context menu drawn by the UI")
+    x.settle()
+    x.key(9)  # Escape
+    x.run_until(lambda: x.pixel(*inside) != DARK_CANVAS, 20, "the menu closed by Escape")
+    x.settle()
+    # again, and a click on its second item closes it too
+    x.click(mx, my, 3)
+    x.run_until(lambda: x.pixel(*inside) == DARK_CANVAS, 20, "the context menu again")
+    x.settle()
+    x.click(mx + 40, my + 5 + 30 + 15)
+    x.run_until(lambda: x.pixel(*inside) != DARK_CANVAS, 20, "the menu closed by choosing an item")
+    x.settle()
+    # the border: the UI's, one pixel
+    check(x.pixel(0, H // 2) == DARK_BORDER and x.pixel(W - 1, H // 2) == DARK_BORDER and x.pixel(1, H // 2) == DARK_PAGE,
+          f"the UI's 1-pixel window border: {x.pixel(0, H // 2).hex()}")
+    # an edge: its resize cursor, and a press hands the resize to the window manager
+    x.motion(W - 2, H // 2)
+    x.settle()
+    x.motion(W - 3, H - 3)
+    x.settle()
+    check({108, 14} <= x.glyph_cursors, f"resize cursors from the cursor font: {sorted(x.glyph_cursors)}")
+    n, u = len(x.sent), x.ungrabs
+    x.press(W - 2, H // 2)
+    x.settle()
+    x.release(W - 2, H // 2)
+    mr = x.wm_messages("_NET_WM_MOVERESIZE", n)
+    check(x.ungrabs > u and mr and mr[0][:4] == (W - 2 + WIN_X, H // 2 + WIN_Y, 3, 1),
+          f"the right edge: UngrabPointer, _NET_WM_MOVERESIZE at the root position, direction 3 (right): {mr}")
+    x.motion(W // 2, H // 2)
+    x.settle()
+    # the title bar: a press moves the window (direction 8) ...
+    n = len(x.sent)
+    x.press(600, TITLE_Y)
+    x.settle()
+    x.release(600, TITLE_Y)
+    x.settle()
+    mr = x.wm_messages("_NET_WM_MOVERESIZE", n)
+    check(mr and mr[0][2] == 8, f"the title bar moves the window: {mr}")
+    # ... and a double click maximizes (no border any more), another restores
+    for on in (1, 0):
+        n = len(x.sent)
+        for _ in range(2):
+            x.press(620, TITLE_Y)
+            x.release(620, TITLE_Y)
+        x.settle()
+        st = x.wm_messages("_NET_WM_STATE", n)
+        check(st and st[-1][:3] == (on, x.atom("_NET_WM_STATE_MAXIMIZED_HORZ"), x.atom("_NET_WM_STATE_MAXIMIZED_VERT")),
+              f"double click on the title bar: _NET_WM_STATE {'add' if on else 'remove'} maximized: {st}")
+        border = x.pixel(0, H // 2)
+        check(border == (DARK_PAGE if on else DARK_BORDER), f"{'maximized: no border' if on else 'restored: the border'} ({border.hex()})")
+        time.sleep(0.45)  # the next press is not part of this double click
+    # the UI's own buttons: minimize, maximize, restore
+    n = len(x.sent)
+    x.click(W - MIN_DX, TITLE_Y)
+    x.settle()
+    check(x.wm_messages("WM_CHANGE_STATE", n)[:1] == [(3, 0, 0, 0, 0)], "the minimize button: WM_CHANGE_STATE IconicState")
+    for on in (1, 0):
+        n = len(x.sent)
+        x.click(W - MAX_DX, TITLE_Y)
+        x.settle()
+        st = x.wm_messages("_NET_WM_STATE", n)
+        check(st and st[-1][0] == on, f"the {'maximize' if on else 'restore'} button: _NET_WM_STATE {st}")
+    x.motion(W // 2, H - 260)
+    x.settle()
+    report["window"] = len(x.sent)
+
+
 def full_session(demo, listener, display, xauth, cookie, scenario):
     proc = start(demo, display, xauth)
     conn = accept(listener, proc)
@@ -330,20 +446,24 @@ def full_session(demo, listener, display, xauth, cookie, scenario):
         protos = x.props.get(x.atom("WM_PROTOCOLS"))
         check(protos and struct.unpack("<I", protos[2][:4])[0] == x.atom("WM_DELETE_WINDOW"), "WM_PROTOCOLS: WM_DELETE_WINDOW")
         check(x.props.get(x.atom("XdndAware")) is not None, "XdndAware set")
+        motif = x.props.get(x.atom("_MOTIF_WM_HINTS"))
+        check(motif and motif[0] == x.atom("_MOTIF_WM_HINTS") and motif[1] == 32 and struct.unpack("<5I", motif[2]) == (2, 0, 0, 0, 0),
+              f"_MOTIF_WM_HINTS: decorations, none ({motif})")
         if scenario:
             report = {"first frame": (x.put_images, x.put_bytes)}
             check(x.pixel(5, 60) == LIGHT_PAGE, f"warm paper page colour at (5,60): {x.pixel(5, 60).hex()}")
+            check(x.pixel(0, 60) == LIGHT_BORDER, f"the UI's window border at (0,60): {x.pixel(0, 60).hex()}")
             # the sparklines animate at 60 fps: their pause button, in the status card's title row
             x.click(W - 74, 94)
             x.settle()
-            # theme button: the rightmost 32 x 32 button of the top bar
+            # the theme button: in the title bar, left of the window controls
             x.painted = 0
-            x.click(W - 32, 26)
+            x.click(W - THEME_DX, TITLE_Y)
             x.run_until(lambda: x.painted > W * H // 2, 20, "repaint after the theme click")
             x.settle()
             check(x.pixel(5, 60) == DARK_PAGE, f"ink-black page colour after the theme button: {x.pixel(5, 60).hex()}")
             # the search field (its caret blinks: no waiting for quiet), a key, then a click on the
-            # empty page takes the focus away
+            # empty page (not on the window's left edge) takes the focus away
             x.click(100, 223)
             t0 = time.time()
             while time.time() - t0 < 0.8:
@@ -354,7 +474,7 @@ def full_session(demo, listener, display, xauth, cookie, scenario):
             while time.time() - t0 < 1.0:
                 x.pump(0.05)
             check(x.put_bytes > before, "typing into the search field repaints")
-            x.click(5, 60)
+            x.click(24, 60)
             x.settle()
             # the wheel over the table
             before = x.put_bytes
@@ -366,6 +486,7 @@ def full_session(demo, listener, display, xauth, cookie, scenario):
             x.motion(W // 2, H - 260)
             x.settle()
             check(0 < x.painted < W * H // 3, f"hover repaints a small region ({x.painted} of {W * H} pixels)")
+            menu_and_window(x, W, H, report)
             # a resize
             x.painted = 0
             x.configure(1000, 700)
@@ -380,7 +501,9 @@ def full_session(demo, listener, display, xauth, cookie, scenario):
             idle = x.requests - before
             check(idle == 0, f"a static window sends nothing ({idle} requests in 1.5 s)")
             report.update(requests=x.requests, put_images=x.put_images, max_put=x.max_put, unknown=sorted(x.unknown))
-        x.client_message(x.atom("WM_PROTOCOLS"), x.atom("WM_DELETE_WINDOW"), 0)
+            x.client_message(x.atom("WM_PROTOCOLS"), x.atom("WM_DELETE_WINDOW"), 0)
+        else:
+            x.click(W - CLOSE_DX, TITLE_Y)  # the UI's own close button
         end = time.time() + 15
         while proc.poll() is None and time.time() < end:
             try:
@@ -388,7 +511,7 @@ def full_session(demo, listener, display, xauth, cookie, scenario):
             except EOFError:
                 break
         rc, err = finish(proc)
-        check(rc == 0, f"clean exit after WM_DELETE_WINDOW (exit {rc}): {err}")
+        check(rc == 0, f"clean exit after {'WM_DELETE_WINDOW' if scenario else 'the close button'} (exit {rc}): {err}")
         return report if scenario else {"requests": x.requests, "put_images": x.put_images}
     except Fail as e:
         if os.environ.get("AUI_MOCK_DUMP"):
@@ -426,10 +549,12 @@ def main():
         lst.bind("\0/tmp/.X11-unix/X%d" % disp)
         lst.listen(4)
         rep = full_session(demo, lst, ":%d" % disp, xauth, cookie, True)
-        print(f"x11 mock: abstract socket :{disp}, MIT-MAGIC-COOKIE-1 accepted; first frame {rep['first frame'][0]} PutImage "
-              f"slices ({rep['first frame'][1]} bytes, largest request {rep['max_put']} <= {MAX_REQ * 4}); theme click, typing, "
-              f"wheel, hover, resize, idle (0 requests), WM_DELETE_WINDOW: clean exit; {rep['requests']} requests, "
-              f"{rep['put_images']} PutImage; ignored opcodes {rep['unknown']}")
+        print(f"x11 mock: abstract socket :{disp}, MIT-MAGIC-COOKIE-1 accepted, _MOTIF_WM_HINTS no frame; first frame "
+              f"{rep['first frame'][0]} PutImage slices ({rep['first frame'][1]} bytes, largest request {rep['max_put']} <= "
+              f"{MAX_REQ * 4}); theme click, typing, wheel, hover, the UI's context menu (Escape, click), its 1-pixel border, "
+              f"edge resize and title bar move (_NET_WM_MOVERESIZE), double click and buttons (_NET_WM_STATE, WM_CHANGE_STATE), "
+              f"resize, idle (0 requests), WM_DELETE_WINDOW: clean exit; {rep['requests']} requests, {rep['put_images']} PutImage; "
+              f"ignored opcodes {rep['unknown']}")
 
         # 2. a wrong cookie is refused, and the program says so
         bad = os.path.join(tmp, "Xauthority.bad")
@@ -452,7 +577,7 @@ def main():
         lst.listen(4)
         rep = full_session(demo, lst, "%s:%d" % (path, disp), xauth, cookie, False)
         lst.close()
-        print(f"x11 mock: DISPLAY as a socket path: connected, window, {rep['put_images']} PutImage, clean exit")
+        print(f"x11 mock: DISPLAY as a socket path: connected, window, {rep['put_images']} PutImage, the UI's close button: clean exit")
 
         # 4. a real Xvfb, if there is one
         if a.xvfb:

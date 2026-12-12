@@ -104,7 +104,9 @@ the command's bytes; paths include their points; glyphs and images their `gen`),
 hashes in drawing order into the 32 × 32 tiles each command's bounds touch, and compares
 the tiles with those of the previous frame. Changed tiles become rows of runs, runs merge
 downwards, and neighbouring rectangles merge (least wasted area first) until at most 32
-remain. An unchanged frame yields none: no raster, no copy to the screen.
+remain. An unchanged frame yields none: no raster, no copy to the screen. Hashing bytes
+needs every byte defined: no command structure has a padding byte (checked at compile
+time; `aui_cmd_image` ends in two reserved fields that `aui_cmd_add_image` zeroes).
 
 `aui_invalidate` forces a region (content the list cannot see), `aui_invalidate_all` the
 whole frame (size or scale changes do this automatically). With the debug switch the
@@ -124,9 +126,36 @@ free when nothing changed. A static window takes no CPU at all.
 | Idle | `MsgWaitForMultipleObjectsEx` with a high-resolution waitable timer | `poll` on the socket | `NSTimer` only when a frame is wanted |
 | Text | UTF-16 surrogate pairs, IME composition, candidate window at the caret (`ImmSetCompositionWindow`, `ImmSetCandidateWindow`) | keysyms (Latin-1, Unicode), no input method | `NSTextInputClient` marked text, `firstRectForCharacterRange:` at the caret |
 | Clipboard | `CF_UNICODETEXT` | `CLIPBOARD` both ways (`UTF8_STRING`, `TARGETS`; no `INCR`) | `NSPasteboard` |
-| Menus, drops | `TrackPopupMenuEx`, `WM_DROPFILES` | menu drawn by the UI, XDND (`text/uri-list`) | `NSMenu`, `NSDraggingDestination` |
-| Title bar | `DWMWA_USE_IMMERSIVE_DARK_MODE` follows the theme | `_NET_WM_NAME` (UTF-8) | `NSAppearance` follows the theme |
+| Menus, drops | menu drawn by the UI, `WM_DROPFILES` | menu drawn by the UI, XDND (`text/uri-list`) | menu drawn by the UI, `NSDraggingDestination` |
+| Frame without decorations | `WS_OVERLAPPEDWINDOW` kept; `WM_NCCALCSIZE` gives it all to the client (maximized: the monitor's work area), `WM_NCHITTEST` from `aui_window_hit`, `DwmExtendFrameIntoClientArea` and `DWMWCP_ROUND` | `_MOTIF_WM_HINTS` without decorations; title bar, edges and corners through `_NET_WM_MOVERESIZE`; `_NET_WM_STATE` maximize, `WM_CHANGE_STATE` minimize | titled, transparent title bar, `NSWindowStyleMaskFullSizeContentView`, the three buttons hidden; `performWindowDragWithEvent:`, `zoom:` |
+| System title bar (`decorated`) | `DWMWA_USE_IMMERSIVE_DARK_MODE` follows the theme | `_NET_WM_NAME` (UTF-8) | `NSAppearance` follows the theme |
 | Links | KERNEL32, USER32, GDI32, IMM32, SHELL32, DWMAPI, C runtime | `libc.so.6` only, GLIBC ≤ 2.34 | Cocoa, CoreGraphics, libobjc, libSystem |
+
+### The window, drawn by the UI
+
+Nothing on screen is the system's: popup menus and, unless `aui_app.decorated` asks for the
+system frame, the window's border, title bar and buttons are display list commands like
+everything else.
+
+* **Popup menus.** `aui_popup_menu` opens a card at the pointer, flipped to its other side or
+  pushed inwards to stay 6 units inside the window; three soft shadow layers, 30-unit
+  items, a hint after a tab in the label shown right-aligned, danger items in red, disabled
+  items skipped. Open, it is modal: at `aui_begin` it takes the frame's keys (Up, Down,
+  Enter, Space, Escape) before any widget sees them, it blocks the widgets under it, sets
+  the pointer's shape, and closes on a click outside or when the window loses the focus.
+* **Hit regions.** During a frame the application declares its title bar
+  (`aui_window_drag_rect`); buttons, icon buttons, tabs and text fields inside it exclude
+  themselves, `aui_window_controls` excludes its buttons, `aui_window_exclude_rect` anything
+  else. `aui_end` commits the regions, so the shell can ask `aui_window_hit` between frames,
+  from its own message handling: 10-unit corners and 6-unit edges (only 4 at the top over an
+  excluded widget, so a button touching the top keeps most of itself), then excluded
+  widgets (client), then the title bar (caption). Maximized or decorated windows have no
+  edges; an open menu makes everything client.
+* **Frame.** `aui_end` draws the 1-pixel border as four 1-pixel strips, so that dirty regions
+  inside the window never include it, focused or not in two colours, none when maximized;
+  `aui_window_controls` draws minimize, maximize or restore (on whole pixels at any scale)
+  and close, and asks the shell for the action (`aui_window_action`), which the shell
+  carries out after the frame.
 
 The X11 shell speaks the wire protocol itself: `DISPLAY` as `:N`, `unix:N` or a socket
 path, `/tmp/.X11-unix/XN` then the abstract namespace, MIT-MAGIC-COOKIE-1 from

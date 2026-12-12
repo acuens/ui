@@ -1,9 +1,11 @@
 /*
  * aui_demo.c - interactive demo, headless snapshots, benchmark and self-test of Acuens UI.
  *
- *   aui_demo                    the window: overview and table / typography / image viewport
- *   aui_demo --snapshot DIR     renders demo-light.png, demo-dark.png, demo-type.png and
- *                               demo-image.png (1280 x 800 logical at --scale, default 1.5)
+ *   aui_demo                    the window: overview and table / typography / image viewport,
+ *                               drawn whole by the UI: border, title bar and its buttons too
+ *   aui_demo --snapshot DIR     renders demo-light.png, demo-dark.png, demo-type.png,
+ *                               demo-image.png and demo-menu.png (the table's context menu)
+ *                               (1280 x 800 logical at --scale, default 1.5)
  *   aui_demo --bench            timings: 100,000-row table frame, dirty refresh, glyphs,
  *                               SIMD against the scalar reference
  *   aui_demo --selftest         built-in checks, exit status 0 on success
@@ -117,6 +119,7 @@ typedef struct demo {
     char status[160];
     char dropped[200];
     int snapshot;
+    aui_rect table_rect;  /* where the table was drawn last (logical) */
 } demo;
 
 static demo D;
@@ -393,17 +396,25 @@ static void fmt_int(char *b, size_t n, long v) { /* 100000 -> 100,000 */
     b[o] = 0;
 }
 
+/* the window's title bar, drawn by the UI: brand, tabs, readouts, the dirty-region and theme
+ * buttons, then minimize, maximize and close; everything that is not a button moves the
+ * window, and a double click on it maximizes */
 static void topbar(aui_ctx *ctx, aui_rect bar) {
     static const char *tabs[] = {"总览与表格", "自研字体排版", "图像视口"};
     const aui_theme *t = aui_theme_get(ctx);
-    aui_rect r = aui_inset(bar, 16, 10), b;
+    aui_rect r = bar, b;
     aui_stats st;
     char buf[160], mem[32];
     float w;
     double now = aui_time();
     int i, fps = 0;
     aui_draw_rect(ctx, bar, 0, t->canvas, 0, 0);
+    aui_window_drag_rect(ctx, bar); /* first: the buttons below exclude themselves from it */
+    aui_window_controls(ctx, &r);
     aui_draw_line(ctx, bar.x, bar.y + bar.h - 0.5f, bar.x + bar.w, bar.y + bar.h - 0.5f, 1, t->line);
+    r.x += 16;
+    r.w -= 16 + 8;
+    r = aui_inset(r, 0, 10);
     b = aui_cut_left(&r, aui_text_width(ctx, "Acuens", -1, 17, 0) + 4);
     aui_text_box(ctx, b, "Acuens", 17, t->ink, 0);
     b = aui_cut_left(&r, aui_text_width(ctx, "/ ui", -1, 17, 0) + 22);
@@ -538,6 +549,7 @@ static void tab_overview(aui_ctx *ctx, aui_rect r) {
     desc.row_height = 28;
     desc.cell = cell;
     desc.row_info = row_info;
+    D.table_rect = r;
     ev = aui_vtable(ctx, r, &D.table, &desc, &res);
     if (ev & AUI_VT_SORT) {
         D.sort_col = D.table.sort_col;
@@ -549,12 +561,16 @@ static void tab_overview(aui_ctx *ctx, aui_rect r) {
         rebuild_rows();
     }
     if ((ev & AUI_VT_CONTEXT) && res.row >= 0) {
+        /* drawn by the UI: a danger item, shortcut hints, a separator, a disabled item */
         static const aui_menu_item items[] = {
-            {1, "结束进程", 0}, {2, "打开文件位置", 0}, {0, NULL, AUI_MENU_SEPARATOR},
-            {3, "复制 PID", 0}, {4, "属性", AUI_MENU_DISABLED}};
+            {1, "结束进程\tDel", AUI_MENU_DANGER}, {2, "打开文件位置", 0}, {0, NULL, AUI_MENU_SEPARATOR},
+            {3, "复制 PID\tCtrl+C", 0}, {4, "属性", AUI_MENU_DISABLED}};
         aui_popup_menu(ctx, items, 5);
     }
     ev = aui_menu_result(ctx);
+    /* the shortcuts the menu shows (a focused text field has taken its own keys already) */
+    if (ev <= 0 && D.table.sel >= 0 && aui_key_pressed(ctx, AUI_KEY_DELETE, 0)) ev = 1;
+    if (ev <= 0 && D.table.sel >= 0 && aui_key_pressed(ctx, AUI_KEY_C, AUI_MOD_CTRL)) ev = 3;
     if (ev > 0 && D.table.sel >= 0 && D.table.sel < D.nvis) {
         const proc *q = &D.p[D.vis[D.table.sel]];
         snprintf(D.status, sizeof D.status, "菜单：%s · %s（PID %u）", ev == 1 ? "结束进程" : ev == 2 ? "打开文件位置" : "复制 PID",
@@ -944,9 +960,23 @@ static void setup_state(aui_ctx *ctx, int tab, int dark) {
     aui_invalidate_all(ctx);
 }
 
+/* the table's context menu as a user opens it: a right click on the third row, then the
+ * pointer on its second item, "打开文件位置" (the card is at the pointer: 5 units of padding,
+ * then 30-unit items) */
+static void open_menu(aui_ctx *ctx, offscreen *o, float scale) {
+    float x = D.table_rect.x + 300, y = D.table_rect.y + 32 + 2 * 28 + 14;
+    aui_in_mouse_move(ctx, x * scale, y * scale);
+    aui_in_mouse_button(ctx, AUI_MOUSE_RIGHT, 1);
+    render_frame(ctx, o, scale);
+    aui_in_mouse_button(ctx, AUI_MOUSE_RIGHT, 0); /* released where it went down: the menu stays */
+    render_frame(ctx, o, scale);
+    aui_in_mouse_move(ctx, (x + 48) * scale, (y + 5 + 30 + 15) * scale);
+    render_frame(ctx, o, scale);
+}
+
 static int snapshot(aui_ctx *ctx, const char *dir, float scale) {
-    static const char *names[] = {"demo-light.png", "demo-dark.png", "demo-type.png", "demo-image.png"};
-    static const int tabs[] = {0, 0, 1, 2}, darks[] = {0, 1, 0, 1};
+    static const char *names[] = {"demo-light.png", "demo-dark.png", "demo-type.png", "demo-image.png", "demo-menu.png"};
+    static const int tabs[] = {0, 0, 1, 2, 0}, darks[] = {0, 1, 0, 1, 0};
     offscreen o;
     int i, w = (int)(1280 * scale + 0.5f), h = (int)(800 * scale + 0.5f);
     if (aui_make_dir(dir)) {
@@ -959,12 +989,13 @@ static int snapshot(aui_ctx *ctx, const char *dir, float scale) {
     D.table.sort_col = D.sort_col = 2;
     D.table.sort_desc = D.sort_desc = 1;
     resort();
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < 5; i++) {
         char path[1024];
         size_t len = 0;
         uint8_t *png;
         setup_state(ctx, tabs[i], darks[i]);
         render_frame(ctx, &o, scale);
+        if (i == 4) open_menu(ctx, &o, scale);
         render_frame(ctx, &o, scale); /* settled: second frame of the same state */
         png = png_encode(o.px, w, h, w * 4, &len);
         snprintf(path, sizeof path, "%s/%s", dir, names[i]);

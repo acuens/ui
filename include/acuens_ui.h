@@ -86,7 +86,8 @@ typedef struct aui_cmd_image {
     aui_color tint;             /* multiplies every pixel; 0xFFFFFFFF leaves it */
     uint8_t filter;             /* AUI_FILTER_* */
     uint8_t flags;              /* AUI_IMAGE_* */
-    uint16_t reserved;
+    uint16_t reserved;          /* 0 */
+    uint32_t reserved2;         /* 0; no padding byte anywhere: the dirty tracker hashes the bytes */
 } aui_cmd_image;
 
 typedef struct aui_cmd {
@@ -214,7 +215,10 @@ enum aui_key {
 /* AUI_MOD_CTRL is the shortcut modifier: Ctrl on Windows and Linux, Command on macOS. */
 enum { AUI_MOD_SHIFT = 1, AUI_MOD_CTRL = 2, AUI_MOD_ALT = 4, AUI_MOD_SUPER = 8 };
 enum { AUI_MOUSE_LEFT = 0, AUI_MOUSE_RIGHT = 1, AUI_MOUSE_MIDDLE = 2 };
-enum { AUI_CURSOR_ARROW = 0, AUI_CURSOR_IBEAM, AUI_CURSOR_HRESIZE, AUI_CURSOR_HAND, AUI_CURSOR_MOVE };
+enum {
+    AUI_CURSOR_ARROW = 0, AUI_CURSOR_IBEAM, AUI_CURSOR_HRESIZE, AUI_CURSOR_HAND, AUI_CURSOR_MOVE,
+    AUI_CURSOR_VRESIZE, AUI_CURSOR_NESW, AUI_CURSOR_NWSE /* the window's edges and corners */
+};
 
 /* Fed by the platform shells (and by tests) between frames. Positions in physical pixels. */
 void aui_in_mouse_move(aui_ctx *ctx, float x, float y);
@@ -224,9 +228,8 @@ void aui_in_wheel(aui_ctx *ctx, float dx, float dy);   /* notches; positive dy s
 void aui_in_key(aui_ctx *ctx, int key, int down, int mods);
 void aui_in_text(aui_ctx *ctx, const char *utf8);      /* committed text */
 void aui_in_ime(aui_ctx *ctx, const char *utf8, int cursor); /* composition; "" ends it; cursor in bytes */
-void aui_in_focus(aui_ctx *ctx, int focused);
+void aui_in_focus(aui_ctx *ctx, int focused);          /* losing the focus closes a popup menu */
 void aui_in_drop(aui_ctx *ctx, const char *const *paths, int count);
-void aui_in_menu(aui_ctx *ctx, int id);                /* result of a native popup menu, -1: none */
 
 aui_vec2 aui_mouse(aui_ctx *ctx);                      /* logical */
 int aui_mouse_in(aui_ctx *ctx, aui_rect r);
@@ -320,7 +323,9 @@ aui_id aui_id_of(aui_ctx *ctx, const char *s); /* "label##key": only "label" is 
 enum aui_icon {
     AUI_ICON_SEARCH, AUI_ICON_CLOSE, AUI_ICON_PAUSE, AUI_ICON_PLAY, AUI_ICON_TREE, AUI_ICON_FOLDER,
     AUI_ICON_SUN, AUI_ICON_MOON, AUI_ICON_CHEVRON_RIGHT, AUI_ICON_CHEVRON_DOWN, AUI_ICON_SORT_UP,
-    AUI_ICON_SORT_DOWN, AUI_ICON_FIT, AUI_ICON_ACTUAL, AUI_ICON_FRAME, AUI_ICON_FILE, AUI_ICON_COUNT
+    AUI_ICON_SORT_DOWN, AUI_ICON_FIT, AUI_ICON_ACTUAL, AUI_ICON_FRAME, AUI_ICON_FILE,
+    AUI_ICON_MINIMIZE, AUI_ICON_MAXIMIZE, AUI_ICON_RESTORE, /* window controls, on whole pixels */
+    AUI_ICON_COUNT
 };
 void aui_icon(aui_ctx *ctx, int icon, aui_rect r, aui_color c, float stroke_w);
 
@@ -398,11 +403,43 @@ void aui_imageview_init(aui_imageview_state *st);
 void aui_imageview(aui_ctx *ctx, aui_rect r, aui_imageview_state *st, const aui_image *levels, int nlevels);
 void aui_imageview_zoom(aui_imageview_state *st, aui_rect r, const aui_image *img, float zoom, float ax, float ay);
 
-/* popup menu at the pointer: native on Windows and macOS, drawn by the UI elsewhere */
-enum { AUI_MENU_SEPARATOR = 1, AUI_MENU_DISABLED = 2 };
+/* popup menu at the pointer, drawn by the UI on every platform. A label may carry a shortcut
+ * hint after a tab ("Copy\tCtrl+C"), shown right-aligned. Mouse, or Up / Down / Enter / Space
+ * / Escape; a click outside or the window losing the focus closes it. */
+enum { AUI_MENU_SEPARATOR = 1, AUI_MENU_DISABLED = 2, AUI_MENU_DANGER = 4 };
 typedef struct aui_menu_item { int id; const char *label; int flags; } aui_menu_item;
 void aui_popup_menu(aui_ctx *ctx, const aui_menu_item *items, int n);
 int aui_menu_result(aui_ctx *ctx); /* id chosen since the last frame, -1: none */
+
+/* ------------------------------------------------------------------ window frame */
+
+/* Without system decorations (aui_app.decorated 0, the default) the UI draws the whole window:
+ * a 1-pixel border, the title bar the application lays out, and the minimize, maximize and
+ * close buttons. The platform shell asks aui_window_hit what the pointer is on, so that
+ * moving, resizing from the edges and corners, double-click to maximize and snapping remain
+ * the system's own. */
+enum aui_hit {
+    AUI_HIT_CLIENT = 0,
+    AUI_HIT_CAPTION,
+    AUI_HIT_LEFT, AUI_HIT_RIGHT, AUI_HIT_TOP, AUI_HIT_BOTTOM,
+    AUI_HIT_TOPLEFT, AUI_HIT_TOPRIGHT, AUI_HIT_BOTTOMLEFT, AUI_HIT_BOTTOMRIGHT
+};
+enum { AUI_WIN_NONE = 0, AUI_WIN_MINIMIZE = 1, AUI_WIN_MAXIMIZE = 2, AUI_WIN_RESTORE = 3, AUI_WIN_CLOSE = 4 };
+
+int aui_window_maximized(aui_ctx *ctx);
+int aui_window_focused(aui_ctx *ctx);
+void aui_window_action(aui_ctx *ctx, int action);       /* AUI_WIN_*, carried out by the shell */
+/* This frame's title bar (logical): its empty parts move the window. Declare it before the
+ * widgets in it: buttons, icon buttons, tabs and text fields inside it exclude themselves;
+ * aui_window_exclude_rect excludes anything else interactive. */
+void aui_window_drag_rect(aui_ctx *ctx, aui_rect r);
+void aui_window_exclude_rect(aui_ctx *ctx, aui_rect r);
+/* What the point (x, y), physical, is on, by the regions of the last finished frame: 10-unit
+ * corners and 6-unit edges (none when maximized or decorated; 4 units at the top over an
+ * excluded widget), then excluded widgets, then the title bar, else the client area. */
+int aui_window_hit(aui_ctx *ctx, float x, float y);
+/* Cuts minimize, maximize (or restore) and close off the right end of *bar and draws them. */
+void aui_window_controls(aui_ctx *ctx, aui_rect *bar);
 
 /* ------------------------------------------------------------------ platform shell */
 
@@ -413,6 +450,7 @@ typedef struct aui_app {
     void (*frame)(aui_ctx *ctx, void *user);
     void (*on_drop_files)(aui_ctx *ctx, void *user, const char *const *paths, int count);
     int exit_after_frames;          /* > 0: close after that many frames (smoke tests) */
+    int decorated;                  /* 0: the UI draws the whole window (default); 1: system frame */
 } aui_app;
 
 /* Opens the window and runs until it is closed. Returns 0 after a clean close. */

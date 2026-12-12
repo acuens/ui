@@ -14,6 +14,12 @@
 #define TILE 32
 #define MERGE_MAX 256
 
+/* Commands are hashed byte by byte, and C copies padding bytes as it likes: no command
+ * structure may have any. A compile-time check, in C99. */
+typedef char aui_check_image_unpadded[sizeof(aui_cmd_image) == offsetof(aui_cmd_image, reserved2) + 4 ? 1 : -1];
+typedef char aui_check_rect_unpadded[sizeof(aui_cmd_rect) == offsetof(aui_cmd_rect, stroke_w) + 4 ? 1 : -1];
+typedef char aui_check_glyph_unpadded[sizeof(aui_cmd_glyph) == offsetof(aui_cmd_glyph, gen) + 4 ? 1 : -1];
+
 /* ------------------------------------------------------------------ list */
 
 void aui_cmd_init(aui_cmd_list *cl) { memset(cl, 0, sizeof *cl); }
@@ -97,7 +103,11 @@ void aui_cmd_add_glyph(aui_cmd_list *cl, const aui_cmd_glyph *g) {
 
 void aui_cmd_add_image(aui_cmd_list *cl, const aui_cmd_image *im) {
     aui_cmd *c = push(cl, AUI_CMD_IMAGE);
-    if (c) c->u.image = *im;
+    if (!c) return;
+    c->u.image = *im;
+    /* the hash reads every byte of the command: the reserved fields are always zero */
+    c->u.image.reserved = 0;
+    c->u.image.reserved2 = 0;
 }
 
 /* ------------------------------------------------------------------ hashing */

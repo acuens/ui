@@ -242,6 +242,8 @@ int aui_plat_font_candidates(int style, char (*paths)[AUI_PATH_MAX], int max);
 #define AUI_MAX_FOCUS 64
 #define AUI_MENU_MAX 24
 #define AUI_DROP_MAX 16
+#define AUI_DRAG_MAX 8                   /* title bar rectangles a frame */
+#define AUI_EXCL_MAX 64                  /* excluded widgets a frame */
 
 typedef struct aui_keyev { uint8_t type; uint8_t key; uint8_t mods; uint8_t used; uint16_t off, len; } aui_keyev;
 enum { AUI_KEV_KEY = 1, AUI_KEV_TEXT = 2 };
@@ -292,13 +294,24 @@ struct aui_ctx {
     aui_irect ime_caret;
     int blocked;                         /* an overlay takes the input */
 
-    /* popup menu */
-    int native_menus;
+    /* popup menu, drawn by the UI */
     aui_menu_item menu[AUI_MENU_MAX];
-    char menu_text[AUI_MENU_MAX][64];
-    int menu_n, menu_open, menu_request, menu_hover;
-    float menu_x, menu_y;
+    char menu_text[AUI_MENU_MAX][96];    /* label before the tab */
+    char menu_key[AUI_MENU_MAX][32];     /* shortcut hint after it */
+    int menu_n, menu_open, menu_request;
+    int menu_hover;                      /* highlighted item, -1: none */
+    int menu_press;                      /* item under the left button's press, -1: none */
+    float menu_x, menu_y;                /* physical: where it was asked for */
+    aui_rect menu_box;                   /* logical: where it is drawn */
     int menu_result, menu_pending;
+
+    /* window frame: drawn by the UI unless decorated; hit regions in physical pixels, built
+     * during a frame and committed by aui_end for the shell's hit tests between frames */
+    int decorated, maximized, win_action;
+    aui_rect drag_build[AUI_DRAG_MAX], excl_build[AUI_EXCL_MAX];
+    int ndrag_build, nexcl_build;
+    aui_rect hit_drag[AUI_DRAG_MAX], hit_excl[AUI_EXCL_MAX];
+    int nhit_drag, nhit_excl;
 
     /* drops */
     char *drop[AUI_DROP_MAX];
@@ -326,8 +339,8 @@ struct aui_ctx {
     uint32_t frame_no;
 };
 
-/* platform shells call these around aui_run */
-int aui_ctx_take_menu(aui_ctx *ctx, const aui_menu_item **items, int *n, float *x, float *y);
+/* the window action asked for by the last frame (AUI_WIN_*), cleared; for the platform shells */
+int aui_ctx_take_window_action(aui_ctx *ctx);
 uint32_t aui_hash(const void *p, size_t n, uint32_t seed);
 int aui_damage_compute_ex(aui_damage *d, const aui_cmd_list *cl, int w, int h, aui_irect *out, int max_out,
                           aui_irect *bboxes);
@@ -337,6 +350,7 @@ typedef struct aui_x11_cookie { uint8_t data[64]; int len; } aui_x11_cookie;
 typedef struct aui_x11_event {
     int type, detail;
     int x, y, width, height, count;
+    int root_x, root_y;                  /* pointer events: position on the root window */
     uint32_t state, window, time, atom, format, data[5];
     uint32_t requestor, selection, target, property;
 } aui_x11_event;

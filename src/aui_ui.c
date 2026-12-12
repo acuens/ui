@@ -151,6 +151,7 @@ aui_ctx *aui_create(void) {
     ctx->menu_result = -1;
     ctx->menu_pending = -1;
     ctx->menu_hover = -1;
+    ctx->menu_press = -1;
     ctx->focused_window = 1;
     ctx->mx = ctx->my = -1e6f;
     return ctx;
@@ -243,6 +244,10 @@ void aui_in_focus(aui_ctx *ctx, int focused) {
         memset(ctx->down, 0, sizeof ctx->down);
         memset(ctx->key_down, 0, sizeof ctx->key_down);
         ctx->ime[0] = 0;
+        /* a popup menu does not outlive the window's focus, as a system menu would not */
+        ctx->menu_open = 0;
+        ctx->menu_request = 0;
+        ctx->menu_hover = ctx->menu_press = -1;
     }
 }
 
@@ -256,8 +261,6 @@ void aui_in_drop(aui_ctx *ctx, const char *const *paths, int count) {
         ctx->drop[ctx->ndrop++] = p;
     }
 }
-
-void aui_in_menu(aui_ctx *ctx, int id) { ctx->menu_pending = id; }
 
 aui_vec2 aui_mouse(aui_ctx *ctx) {
     aui_vec2 v;
@@ -332,6 +335,8 @@ aui_atlas_view aui_atlas(aui_ctx *ctx) {
 
 const aui_cmd_list *aui_cmds(aui_ctx *ctx) { return &ctx->cl; }
 
+static void menu_keys(aui_ctx *ctx);
+
 void aui_begin(aui_ctx *ctx, int fb_w, int fb_h, float scale, double time) {
     int i;
     if (!(scale > 0.25f && scale < 8.0f)) scale = 1.0f;
@@ -354,7 +359,10 @@ void aui_begin(aui_ctx *ctx, int fb_w, int fb_h, float scale, double time) {
     ctx->ime_want = 0;
     ctx->nfocus = 0;
     ctx->want_frame = -1.0;
+    ctx->ndrag_build = ctx->nexcl_build = 0;
+    /* an open popup menu is modal: it takes this frame's keys before any widget sees them */
     ctx->blocked = ctx->menu_open;
+    if (ctx->menu_open) menu_keys(ctx);
     ctx->menu_result = ctx->menu_pending;
     ctx->menu_pending = -1;
     ctx->frame_no++;
@@ -376,18 +384,27 @@ void aui_begin(aui_ctx *ctx, int fb_w, int fb_h, float scale, double time) {
 }
 
 static void draw_menu(aui_ctx *ctx);
+static void menu_layout(aui_ctx *ctx);
+static void draw_frame_border(aui_ctx *ctx);
 
 void aui_end(aui_ctx *ctx) {
-    int i;
+    int i, menu_was_open = ctx->menu_open;
+    draw_frame_border(ctx);
     if (ctx->menu_open) draw_menu(ctx);
-    if (ctx->menu_request && !ctx->native_menus) {
+    if (ctx->menu_request) {
         ctx->menu_open = 1;
-        ctx->menu_hover = -1;
+        ctx->menu_hover = ctx->menu_press = -1;
         ctx->menu_request = 0;
+        menu_layout(ctx); /* its box is known from the moment it opens */
         aui_request_frame(ctx, 0);
     }
-    /* a click on nothing focusable takes the focus away */
-    if (ctx->pressed[AUI_MOUSE_LEFT] && !ctx->active && !ctx->menu_open) ctx->focus = 0;
+    /* the hit regions of this frame are the ones the shell's hit tests use until the next */
+    memcpy(ctx->hit_drag, ctx->drag_build, sizeof(aui_rect) * (size_t)ctx->ndrag_build);
+    memcpy(ctx->hit_excl, ctx->excl_build, sizeof(aui_rect) * (size_t)ctx->nexcl_build);
+    ctx->nhit_drag = ctx->ndrag_build;
+    ctx->nhit_excl = ctx->nexcl_build;
+    /* a click on nothing focusable takes the focus away (not the click that closed a menu) */
+    if (ctx->pressed[AUI_MOUSE_LEFT] && !ctx->active && !ctx->menu_open && !menu_was_open) ctx->focus = 0;
     if (ctx->focus) { /* focus on a widget that is gone */
         int found = 0;
         for (i = 0; i < ctx->nfocus; i++) found |= ctx->focus_order[i] == ctx->focus;
@@ -408,16 +425,6 @@ void aui_end(aui_ctx *ctx) {
     ctx->pmy = ctx->my;
     ctx->stats.build_ms = (aui_time() - ctx->build_t0) * 1000.0;
     ctx->stats.frames++;
-}
-
-int aui_ctx_take_menu(aui_ctx *ctx, const aui_menu_item **items, int *n, float *x, float *y) {
-    if (!ctx->menu_request || !ctx->native_menus) return 0;
-    ctx->menu_request = 0;
-    *items = ctx->menu;
-    *n = ctx->menu_n;
-    *x = ctx->menu_x;
-    *y = ctx->menu_y;
-    return 1;
 }
 
 void aui_invalidate(aui_ctx *ctx, aui_rect r) {
@@ -977,11 +984,40 @@ static void focusable(aui_ctx *ctx, aui_id id) {
     if (ctx->nfocus < AUI_MAX_FOCUS) ctx->focus_order[ctx->nfocus++] = id;
 }
 
+static aui_rect phys(aui_ctx *ctx, aui_rect r) {
+    r.x *= ctx->scale;
+    r.y *= ctx->scale;
+    r.w *= ctx->scale;
+    r.h *= ctx->scale;
+    return r;
+}
+
+static int overlap(aui_rect a, aui_rect b) { return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h; }
+
+static void exclude_phys(aui_ctx *ctx, aui_rect p) {
+    if (ctx->nexcl_build < AUI_EXCL_MAX && p.w > 0 && p.h > 0) ctx->excl_build[ctx->nexcl_build++] = p;
+}
+
+/* an interactive widget inside a declared title bar is excluded from it: clicks there are the
+ * widget's, not a window move */
+static void hit_widget(aui_ctx *ctx, aui_rect r) {
+    aui_rect p;
+    int i;
+    if (!ctx->ndrag_build) return;
+    p = phys(ctx, r);
+    for (i = 0; i < ctx->ndrag_build; i++)
+        if (overlap(p, ctx->drag_build[i])) {
+            exclude_phys(ctx, p);
+            return;
+        }
+}
+
 /* hover, press, click; keyboard activation with Enter or Space when focused */
 static int behave(aui_ctx *ctx, aui_id id, aui_rect r, int disabled, int *hover, int *held) {
     int h = !disabled && !ctx->blocked && aui_mouse_in(ctx, r) && (!ctx->active || ctx->active == id);
     int clicked = 0;
     if (!disabled) focusable(ctx, id);
+    hit_widget(ctx, r);
     if (h) ctx->hot = id;
     if (h && ctx->pressed[AUI_MOUSE_LEFT]) {
         ctx->active = id;
@@ -1084,6 +1120,47 @@ static void moon(aui_ctx *ctx, const icon_xf *t, aui_color c) {
         out[k++].y = t->y + b[i].y * t->k;
     }
     aui_draw_path(ctx, out, k, 0, c, AUI_PATH_FILL | AUI_PATH_CLOSED);
+}
+
+/* minimize, maximize and restore on whole physical pixels: a 10-unit glyph in a 16-unit box,
+ * strokes of whole pixels, so they stay sharp at any scale */
+static void window_glyph(aui_ctx *ctx, int icon, aui_rect r, aui_color c, float sw) {
+    aui_rect p = snap(ctx, r), q;
+    float s = aui_roundf(AUI_MIN(p.w, p.h) * 10.0f / 16.0f), lw = (float)AUI_MAX(1, (int)aui_floorf(sw * ctx->scale + 0.25f));
+    float x0 = p.x + aui_roundf((p.w - s) * 0.5f), y0 = p.y + aui_roundf((p.h - s) * 0.5f), d, rad[4];
+    int k;
+    if (s < 4) return;
+    for (k = 0; k < 4; k++) rad[k] = aui_roundf(ctx->scale);
+    switch (icon) {
+    case AUI_ICON_MINIMIZE:
+        q.x = x0;
+        q.y = y0 + aui_roundf((s - lw) * 0.5f);
+        q.w = s;
+        q.h = lw;
+        emit_rect(ctx, q, NULL, c, 0, 0);
+        break;
+    case AUI_ICON_MAXIMIZE:
+        q.x = x0;
+        q.y = y0;
+        q.w = q.h = s;
+        emit_rect(ctx, q, rad, 0, c, lw);
+        break;
+    default: /* restore: the front window, and the visible parts of the one behind it */
+        d = AUI_MAX(2.0f, aui_roundf(s * 0.2f));
+        q.x = x0;
+        q.y = y0 + d;
+        q.w = q.h = s - d;
+        emit_rect(ctx, q, rad, 0, c, lw);
+        q.x = x0 + d; q.y = y0; q.w = s - d; q.h = lw;            /* top */
+        emit_rect(ctx, q, NULL, c, 0, 0);
+        q.x = x0 + s - lw; q.y = y0 + lw; q.w = lw; q.h = s - d - lw; /* right */
+        emit_rect(ctx, q, NULL, c, 0, 0);
+        q.x = x0 + d; q.y = y0 + lw; q.w = lw; q.h = d - lw;       /* down to the front's top */
+        emit_rect(ctx, q, NULL, c, 0, 0);
+        q.x = x0 + s - d; q.y = y0 + s - d - lw; q.w = d - lw; q.h = lw; /* in from the front's right */
+        emit_rect(ctx, q, NULL, c, 0, 0);
+        break;
+    }
 }
 
 void aui_icon(aui_ctx *ctx, int icon, aui_rect r, aui_color c, float sw) {
@@ -1196,6 +1273,9 @@ void aui_icon(aui_ctx *ctx, int icon, aui_rect r, aui_color c, float sw) {
         ipath(ctx, &t, b, 3, sw, c, AUI_PATH_STROKE);
         break;
     }
+    case AUI_ICON_MINIMIZE:
+    case AUI_ICON_MAXIMIZE:
+    case AUI_ICON_RESTORE: window_glyph(ctx, icon, r, c, sw); break;
     default: break;
     }
 }
@@ -1281,6 +1361,7 @@ int aui_tabs(aui_ctx *ctx, aui_rect r, const char *const *labels, int n, int *ac
     float x = r.x + 4;
     int i, changed = 0, old = *active;
     focusable(ctx, id);
+    hit_widget(ctx, r);
     aui_draw_rect(ctx, r, RADIUS + 2, t->tag, t->line_soft, 1);
     for (i = 0; i < n; i++) {
         aui_rect s;
@@ -1468,6 +1549,7 @@ int aui_input(aui_ctx *ctx, aui_rect r, aui_input_state *st, const char *placeho
     if (st->cursor > st->len) st->cursor = st->len;
     if (st->anchor > st->len) st->anchor = st->len;
     focusable(ctx, id);
+    hit_widget(ctx, r);
     if (search) {
         inner.x += 20;
         inner.w -= 20;
@@ -2001,11 +2083,15 @@ void aui_imageview(aui_ctx *ctx, aui_rect r, aui_imageview_state *st, const aui_
     if (hover) {
         ctx->cursor = st->dragging ? AUI_CURSOR_MOVE : AUI_CURSOR_HAND;
         if (ctx->wheel_y != 0) {
-            float z = st->zoom, f = ctx->wheel_y > 0 ? 1.0f : -1.0f, steps = aui_absf(ctx->wheel_y);
-            while (steps > 0) {
-                z *= f > 0 ? 1.18f : 1.0f / 1.18f;
-                steps -= 1;
-            }
+            /* 18 % a whole notch; a trackpad's fraction of a notch zooms by that fraction of
+             * it, not by a whole step; at most 16 notches a frame */
+            float z = st->zoom, steps = aui_absf(ctx->wheel_y), frac;
+            int up = ctx->wheel_y > 0, whole, k;
+            if (!(steps < 16.0f)) steps = 16.0f;
+            whole = (int)steps;
+            frac = steps - (float)whole;
+            for (k = 0; k < whole; k++) z = up ? z * 1.18f : z / 1.18f;
+            if (frac > 0.0f) z = up ? z * (1.0f + 0.18f * frac) : z / (1.0f + 0.18f * frac);
             aui_imageview_zoom(st, r, img, z, ctx->mx - cx, ctx->my - cy);
         }
         if (ctx->pressed[AUI_MOUSE_LEFT]) {
@@ -2084,77 +2170,298 @@ void aui_imageview(aui_ctx *ctx, aui_rect r, aui_imageview_state *st, const aui_
 
 /* ------------------------------------------------------------------ popup menu */
 
+/* Drawn by the UI on every platform, from the five primitives: a card with a soft layered
+ * shadow, 30-unit items, right-aligned shortcut hints, danger and disabled items. It is
+ * modal while open: it takes the frame's keys, blocks the widgets under it and decides the
+ * pointer's shape. */
+#define MENU_ITEM_H 30.0f
+#define MENU_SEP_H 9.0f
+#define MENU_PAD_Y 5.0f   /* inside the card, above and below the items */
+#define MENU_PAD_X 4.0f   /* inside the card, left and right of the items */
+#define MENU_TEXT_X 10.0f /* inside an item, left and right of its text */
+#define MENU_KEY_GAP 24.0f
+#define MENU_MIN_W 168.0f
+#define MENU_MARGIN 6.0f  /* kept from the window's edges */
+#define MENU_RADIUS 8.0f
+
+/* at most cap - 1 bytes, cut on a code point boundary */
+static void copy_utf8(char *dst, int cap, const char *src, int len) {
+    if (len > cap - 1) {
+        len = cap - 1;
+        while (len > 0 && ((uint8_t)src[len] & 0xC0) == 0x80) len--;
+    }
+    memcpy(dst, src, (size_t)len);
+    dst[len] = 0;
+}
+
 void aui_popup_menu(aui_ctx *ctx, const aui_menu_item *items, int n) {
     int i;
     if (n > AUI_MENU_MAX) n = AUI_MENU_MAX;
+    if (n < 0 || !items) n = 0;
     for (i = 0; i < n; i++) {
+        const char *l = items[i].label ? items[i].label : "", *tab = strchr(l, '\t');
+        int len = tab ? (int)(tab - l) : (int)strlen(l);
         ctx->menu[i] = items[i];
-        snprintf(ctx->menu_text[i], sizeof ctx->menu_text[i], "%s", items[i].label ? items[i].label : "");
+        copy_utf8(ctx->menu_text[i], (int)sizeof ctx->menu_text[i], l, len);
+        copy_utf8(ctx->menu_key[i], (int)sizeof ctx->menu_key[i], tab ? tab + 1 : "", tab ? (int)strlen(tab + 1) : 0);
         ctx->menu[i].label = ctx->menu_text[i];
     }
     ctx->menu_n = n;
     ctx->menu_x = ctx->mx;
     ctx->menu_y = ctx->my;
-    ctx->menu_request = 1;
+    ctx->menu_request = n > 0;
 }
 
 int aui_menu_result(aui_ctx *ctx) { return ctx->menu_result; }
 
-/* the menu drawn by the UI, for platforms without a native one */
-static void draw_menu(aui_ctx *ctx) {
-    const aui_theme *t = &ctx->theme;
-    float w = 0, ih = 30, sh = 9, h = 8, x, y;
-    aui_rect box;
-    int i, hover = -1;
-    aui_vec2 m = aui_mouse(ctx);
-    aui_vec2 size = aui_size(ctx);
-    for (i = 0; i < ctx->menu_n; i++) {
-        w = AUI_MAX(w, aui_text_width(ctx, ctx->menu[i].label, -1, UI_SIZE, 0));
-        h += (ctx->menu[i].flags & AUI_MENU_SEPARATOR) ? sh : ih;
+static int menu_enabled(const aui_ctx *ctx, int i) {
+    return i >= 0 && i < ctx->menu_n && !(ctx->menu[i].flags & (AUI_MENU_SEPARATOR | AUI_MENU_DISABLED));
+}
+
+/* the next enabled item from `from` in direction dir, wrapping around; -1 if there is none */
+static int menu_step(const aui_ctx *ctx, int from, int dir) {
+    int k, i = from;
+    for (k = 0; k < ctx->menu_n; k++) {
+        i = i < 0 ? (dir > 0 ? 0 : ctx->menu_n - 1) : (i + dir + ctx->menu_n) % ctx->menu_n;
+        if (menu_enabled(ctx, i)) return i;
     }
-    w += 40;
-    x = ctx->menu_x / ctx->scale;
-    y = ctx->menu_y / ctx->scale;
-    if (x + w > size.x - 4) x = AUI_MAX(4, size.x - 4 - w);
-    if (y + h > size.y - 4) y = AUI_MAX(4, size.y - 4 - h);
-    box.x = x;
-    box.y = y;
-    box.w = w;
-    box.h = h;
-    aui_push_clip(ctx, aui_inset(box, -12, -12));
-    aui_draw_rect(ctx, aui_inset(box, -3, -3), RADIUS + 3, fade(t->ink, t->dark ? 0.3f : 0.07f), 0, 0);
-    aui_draw_rect(ctx, box, RADIUS + 1, t->canvas, t->line, 1);
-    y += 4;
+    return -1;
+}
+
+/* closes the menu; chosen >= 0: that item's id is the next frame's aui_menu_result */
+static void menu_close(aui_ctx *ctx, int chosen) {
+    if (chosen >= 0) ctx->menu_pending = ctx->menu[chosen].id;
+    ctx->menu_open = 0;
+    ctx->menu_hover = ctx->menu_press = -1;
+    aui_request_frame(ctx, 0);
+}
+
+/* at aui_begin while the menu is open: Up and Down move the highlight over the enabled
+ * items, Enter and Space choose, Escape closes; no other widget sees a key or any text */
+static void menu_keys(aui_ctx *ctx) {
+    int i;
+    for (i = 0; i < ctx->nkq; i++) {
+        aui_keyev *e = &ctx->kq[i];
+        if (e->used) continue;
+        e->used = 1;
+        if (e->type != AUI_KEV_KEY || !ctx->menu_open) continue;
+        switch (e->key) {
+        case AUI_KEY_DOWN: ctx->menu_hover = menu_step(ctx, ctx->menu_hover, 1); break;
+        case AUI_KEY_UP: ctx->menu_hover = menu_step(ctx, ctx->menu_hover, -1); break;
+        case AUI_KEY_ENTER:
+        case AUI_KEY_SPACE:
+            if (menu_enabled(ctx, ctx->menu_hover)) menu_close(ctx, ctx->menu_hover);
+            break;
+        case AUI_KEY_ESCAPE: menu_close(ctx, -1); break;
+        default: break;
+        }
+    }
+}
+
+/* the card's box (logical): at the pointer, flipped to the pointer's other side or pushed
+ * inwards so that it stays 6 units inside the window */
+static void menu_layout(aui_ctx *ctx) {
+    aui_vec2 size = aui_size(ctx);
+    float main_w = 0, key_w = 0, w, h = 2 * MENU_PAD_Y, x, y;
+    int i;
     for (i = 0; i < ctx->menu_n; i++) {
-        const aui_menu_item *it = &ctx->menu[i];
-        aui_rect ir;
-        if (it->flags & AUI_MENU_SEPARATOR) {
-            aui_draw_line(ctx, x + 8, y + sh * 0.5f, x + w - 8, y + sh * 0.5f, 1, t->line_soft);
-            y += sh;
+        if (ctx->menu[i].flags & AUI_MENU_SEPARATOR) {
+            h += MENU_SEP_H;
             continue;
         }
-        ir.x = x + 4;
+        h += MENU_ITEM_H;
+        main_w = AUI_MAX(main_w, aui_text_width(ctx, ctx->menu_text[i], -1, UI_SIZE, 0));
+        if (ctx->menu_key[i][0]) key_w = AUI_MAX(key_w, aui_text_width(ctx, ctx->menu_key[i], -1, UI_SMALL, 0));
+    }
+    w = 2 * (MENU_PAD_X + MENU_TEXT_X) + main_w + (key_w > 0 ? MENU_KEY_GAP + key_w : 0);
+    w = aui_ceilf(AUI_MAX(w, MENU_MIN_W));
+    x = aui_roundf(ctx->menu_x / ctx->scale);
+    y = aui_roundf(ctx->menu_y / ctx->scale);
+    if (x + w > size.x - MENU_MARGIN && x - w >= MENU_MARGIN) x -= w; /* to the pointer's left */
+    if (y + h > size.y - MENU_MARGIN && y - h >= MENU_MARGIN) y -= h; /* above the pointer */
+    x = AUI_MAX(MENU_MARGIN, AUI_MIN(x, size.x - MENU_MARGIN - w));  /* and never past the margins */
+    y = AUI_MAX(MENU_MARGIN, AUI_MIN(y, size.y - MENU_MARGIN - h));
+    ctx->menu_box.x = x;
+    ctx->menu_box.y = y;
+    ctx->menu_box.w = w;
+    ctx->menu_box.h = h;
+}
+
+/* the whole frame as the clip, for what aui_end draws over everything */
+static void full_clip(aui_ctx *ctx) {
+    aui_irect c;
+    c.x = c.y = 0;
+    c.w = ctx->fb_w;
+    c.h = ctx->fb_h;
+    ctx->nclip = 0;
+    if (memcmp(&c, &ctx->clip_cur, sizeof c)) {
+        ctx->clip_cur = c;
+        ctx->clip_emitted = 0;
+    }
+}
+
+static void draw_menu(aui_ctx *ctx) {
+    static const float grow[3] = {5, 3, 1}, drop[3] = {4, 2, 1};
+    static const float a_light[3] = {0.03f, 0.05f, 0.07f}, a_dark[3] = {0.18f, 0.28f, 0.40f};
+    const aui_theme *t = &ctx->theme;
+    aui_vec2 m = aui_mouse(ctx);
+    aui_rect box, ir;
+    float y;
+    int i, under = -1, inside, moved_since_open;
+    menu_layout(ctx);
+    box = ctx->menu_box;
+    inside = ctx->mouse_inside && pt_in(box, m.x, m.y);
+    y = box.y + MENU_PAD_Y; /* the enabled item under the pointer */
+    for (i = 0; i < ctx->menu_n; i++) {
+        float ih = (ctx->menu[i].flags & AUI_MENU_SEPARATOR) ? MENU_SEP_H : MENU_ITEM_H;
+        ir.x = box.x + MENU_PAD_X;
         ir.y = y;
-        ir.w = w - 8;
+        ir.w = box.w - 2 * MENU_PAD_X;
         ir.h = ih;
-        if (pt_in(ir, m.x, m.y) && !(it->flags & AUI_MENU_DISABLED)) {
-            hover = i;
-            aui_draw_rect(ctx, ir, RADIUS - 2, t->hover, 0, 0);
-        }
-        aui_text_box(ctx, aui_inset(ir, 12, 0), it->label, UI_SIZE, (it->flags & AUI_MENU_DISABLED) ? t->muted : t->ink, 0);
+        if (inside && menu_enabled(ctx, i) && pt_in(ir, m.x, m.y)) under = i;
         y += ih;
     }
-    aui_pop_clip(ctx);
-    if (hover != ctx->menu_hover) ctx->menu_hover = hover;
-    if (ctx->released[AUI_MOUSE_LEFT] && hover >= 0) {
-        ctx->menu_pending = ctx->menu[hover].id;
-        ctx->menu_open = 0;
-        aui_request_frame(ctx, 0);
-    } else if ((ctx->pressed[AUI_MOUSE_LEFT] || ctx->pressed[AUI_MOUSE_RIGHT]) && !pt_in(box, m.x, m.y)) {
-        ctx->menu_open = 0;
-        aui_request_frame(ctx, 0);
-    } else if (aui_key_pressed(ctx, AUI_KEY_ESCAPE, 0)) {
-        ctx->menu_open = 0;
-        aui_request_frame(ctx, 0);
+    /* the pointer moving takes the highlight over from the keyboard */
+    if (ctx->mx != ctx->pmx || ctx->my != ctx->pmy) ctx->menu_hover = under;
+    moved_since_open = ctx->mx != ctx->menu_x || ctx->my != ctx->menu_y;
+    if (ctx->pressed[AUI_MOUSE_LEFT]) ctx->menu_press = under;
+    if ((ctx->released[AUI_MOUSE_LEFT] && under >= 0 && under == ctx->menu_press) ||
+        (ctx->released[AUI_MOUSE_RIGHT] && under >= 0 && moved_since_open)) { /* right: press, drag, release */
+        menu_close(ctx, under);
+    } else if ((ctx->pressed[AUI_MOUSE_LEFT] || ctx->pressed[AUI_MOUSE_RIGHT] || ctx->pressed[AUI_MOUSE_MIDDLE]) && !inside) {
+        menu_close(ctx, -1);
+    }
+    /* the menu decides the pointer's shape, never a text field or a column edge under it */
+    ctx->cursor = under >= 0 ? AUI_CURSOR_HAND : AUI_CURSOR_ARROW;
+    if (!ctx->menu_open) return;
+    full_clip(ctx);
+    for (i = 0; i < 3; i++) { /* the shadow: three soft layers, lower and wider outwards */
+        aui_rect s = aui_inset(box, -grow[i], -grow[i]);
+        s.y += drop[i];
+        aui_draw_rect(ctx, s, MENU_RADIUS + grow[i], fade(t->dark ? AUI_HEX(0x000000) : t->ink, t->dark ? a_dark[i] : a_light[i]), 0, 0);
+    }
+    aui_draw_rect(ctx, box, MENU_RADIUS, t->canvas, t->line, 1);
+    y = box.y + MENU_PAD_Y;
+    for (i = 0; i < ctx->menu_n; i++) {
+        const aui_menu_item *it = &ctx->menu[i];
+        int danger = (it->flags & AUI_MENU_DANGER) != 0, off = (it->flags & AUI_MENU_DISABLED) != 0;
+        aui_rect tr;
+        if (it->flags & AUI_MENU_SEPARATOR) {
+            aui_draw_line(ctx, box.x + 10, y + MENU_SEP_H * 0.5f, box.x + box.w - 10, y + MENU_SEP_H * 0.5f, 1, t->line_soft);
+            y += MENU_SEP_H;
+            continue;
+        }
+        ir.x = box.x + MENU_PAD_X;
+        ir.y = y;
+        ir.w = box.w - 2 * MENU_PAD_X;
+        ir.h = MENU_ITEM_H;
+        if (i == ctx->menu_hover && !off)
+            aui_draw_rect(ctx, ir, 5, danger ? mix(t->canvas, t->red, t->dark ? 0.22f : 0.10f) : t->hover, 0, 0);
+        tr = aui_inset(ir, MENU_TEXT_X, 0);
+        aui_text_box(ctx, tr, ctx->menu_text[i], UI_SIZE, off ? t->muted : danger ? t->red : t->ink, 0);
+        if (ctx->menu_key[i][0]) aui_text_box(ctx, tr, ctx->menu_key[i], UI_SMALL, t->muted, AUI_TEXT_RIGHT);
+        y += MENU_ITEM_H;
+    }
+}
+
+/* ------------------------------------------------------------------ window frame */
+
+int aui_window_maximized(aui_ctx *ctx) { return ctx->maximized; }
+int aui_window_focused(aui_ctx *ctx) { return ctx->focused_window; }
+
+void aui_window_action(aui_ctx *ctx, int action) {
+    if (action < AUI_WIN_MINIMIZE || action > AUI_WIN_CLOSE) return;
+    ctx->win_action = action;
+    follow_up(ctx);
+}
+
+int aui_ctx_take_window_action(aui_ctx *ctx) {
+    int a = ctx->win_action;
+    ctx->win_action = AUI_WIN_NONE;
+    return a;
+}
+
+void aui_window_drag_rect(aui_ctx *ctx, aui_rect r) {
+    if (ctx->ndrag_build < AUI_DRAG_MAX && r.w > 0 && r.h > 0) ctx->drag_build[ctx->ndrag_build++] = phys(ctx, r);
+}
+
+void aui_window_exclude_rect(aui_ctx *ctx, aui_rect r) { exclude_phys(ctx, phys(ctx, r)); }
+
+int aui_window_hit(aui_ctx *ctx, float x, float y) {
+    float s = ctx->scale, w = (float)ctx->fb_w, h = (float)ctx->fb_h, edge = 6 * s, corner = 10 * s, top = edge;
+    int i, excluded = 0;
+    if (ctx->menu_open || ctx->fb_w <= 0 || ctx->fb_h <= 0) return AUI_HIT_CLIENT;
+    if (!(x >= 0 && y >= 0 && x < w && y < h)) return AUI_HIT_CLIENT;
+    for (i = 0; i < ctx->nhit_excl; i++) excluded |= pt_in(ctx->hit_excl[i], x, y);
+    if (!ctx->decorated && !ctx->maximized) {
+        int l = x < corner, r = x >= w - corner, tp = y < corner, b = y >= h - corner;
+        if (tp && l) return AUI_HIT_TOPLEFT;
+        if (tp && r) return AUI_HIT_TOPRIGHT;
+        if (b && l) return AUI_HIT_BOTTOMLEFT;
+        if (b && r) return AUI_HIT_BOTTOMRIGHT;
+        if (excluded) top = 4 * s; /* a button touching the top keeps all of itself but a thin band */
+        if (x < edge) return AUI_HIT_LEFT;
+        if (x >= w - edge) return AUI_HIT_RIGHT;
+        if (y < top) return AUI_HIT_TOP;
+        if (y >= h - edge) return AUI_HIT_BOTTOM;
+    }
+    if (excluded) return AUI_HIT_CLIENT;
+    for (i = 0; i < ctx->nhit_drag; i++)
+        if (pt_in(ctx->hit_drag[i], x, y)) return AUI_HIT_CAPTION;
+    return AUI_HIT_CLIENT;
+}
+
+/* the 1-pixel border around a window without system decorations, over everything but a menu */
+static void draw_frame_border(aui_ctx *ctx) {
+    const aui_theme *t = &ctx->theme;
+    aui_rect e[4];
+    aui_color c;
+    float w = (float)ctx->fb_w, h = (float)ctx->fb_h;
+    int i;
+    if (ctx->decorated || ctx->maximized || ctx->fb_w < 3 || ctx->fb_h < 3) return;
+    c = ctx->focused_window ? mix(t->line, t->muted, t->dark ? 0.35f : 0.28f) : t->line_soft;
+    full_clip(ctx);
+    /* four 1-pixel strips rather than one stroked rectangle: a dirty region inside the window
+     * never touches them */
+    e[0].x = 0; e[0].y = 0; e[0].w = w; e[0].h = 1;
+    e[1].x = 0; e[1].y = h - 1; e[1].w = w; e[1].h = 1;
+    e[2].x = 0; e[2].y = 1; e[2].w = 1; e[2].h = h - 2;
+    e[3].x = w - 1; e[3].y = 1; e[3].w = 1; e[3].h = h - 2;
+    for (i = 0; i < 4; i++) emit_rect(ctx, e[i], NULL, c, 0, 0);
+}
+
+void aui_window_controls(aui_ctx *ctx, aui_rect *bar) {
+    static const char *const names[3] = {"aui:window-minimize", "aui:window-maximize", "aui:window-close"};
+    const aui_theme *t = &ctx->theme;
+    aui_rect b[3], sep;
+    int i;
+    for (i = 2; i >= 0; i--) b[i] = aui_cut_right(bar, 42);
+    sep = aui_cut_right(bar, 9); /* a hairline between them and the application's own buttons */
+    aui_draw_line(ctx, sep.x + 4, sep.y + sep.h * 0.5f - 10, sep.x + 4, sep.y + sep.h * 0.5f + 10, 1, t->line_soft);
+    for (i = 0; i < 3; i++) {
+        aui_id id = aui_id_of(ctx, names[i]);
+        int close = i == 2, hover = !ctx->blocked && aui_mouse_in(ctx, b[i]) && (!ctx->active || ctx->active == id), held;
+        int icon = i == 0 ? AUI_ICON_MINIMIZE : i == 1 ? (ctx->maximized ? AUI_ICON_RESTORE : AUI_ICON_MAXIMIZE) : AUI_ICON_CLOSE;
+        aui_color bg = 0, fg = ctx->focused_window ? t->ink2 : t->muted;
+        aui_rect ir;
+        exclude_phys(ctx, phys(ctx, b[i]));
+        if (hover) ctx->hot = id;
+        if (hover && ctx->pressed[AUI_MOUSE_LEFT]) ctx->active = id;
+        held = hover && ctx->active == id && ctx->down[AUI_MOUSE_LEFT];
+        if (close) {
+            bg = held ? mix(t->red, t->ink, 0.15f) : hover ? t->red : 0;
+            if (hover) fg = AUI_HEX(0xfaf8f4);
+        } else {
+            bg = held ? t->tag : hover ? t->hover : 0;
+            if (hover) fg = t->ink;
+        }
+        aui_draw_rect(ctx, b[i], 0, bg, 0, 0);
+        ir.w = ir.h = close ? 20.0f : 16.0f;
+        ir.x = b[i].x + (b[i].w - ir.w) * 0.5f;
+        ir.y = b[i].y + (b[i].h - ir.h) * 0.5f;
+        aui_icon(ctx, icon, ir, fg, 1);
+        if (hover && ctx->active == id && ctx->released[AUI_MOUSE_LEFT])
+            aui_window_action(ctx, i == 0 ? AUI_WIN_MINIMIZE : i == 1 ? (ctx->maximized ? AUI_WIN_RESTORE : AUI_WIN_MAXIMIZE)
+                                                                        : AUI_WIN_CLOSE);
     }
 }

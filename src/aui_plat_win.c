@@ -1,10 +1,15 @@
 /*
- * aui_plat_win.c - the Windows shell: plain Win32. Per-Monitor DPI v2, immersive dark title
- * bar, a top-down 32 bpp DIB section presented with BitBlt per dirty rectangle, an event
- * driven loop (no frame, no CPU while nothing changes), UTF-16 text input with surrogate
- * pairs, IME composition with the candidate window at the caret, clipboard, dropped files
- * and native popup menus. Imports only KERNEL32, USER32, GDI32, IMM32, SHELL32, DWMAPI
- * and the C runtime.
+ * aui_plat_win.c - the Windows shell: plain Win32. Per-Monitor DPI v2, a top-down 32 bpp DIB
+ * section presented with BitBlt per dirty rectangle, an event driven loop (no frame, no CPU
+ * while nothing changes), UTF-16 text input with surrogate pairs, IME composition with the
+ * candidate window at the caret, clipboard and dropped files. Imports only KERNEL32, USER32,
+ * GDI32, IMM32, SHELL32, DWMAPI and the C runtime.
+ *
+ * The window keeps WS_OVERLAPPEDWINDOW, so that snapping, Win+arrows, the taskbar animations,
+ * Alt+Space and the DWM shadow and rounded corners stay the system's; without decorations
+ * (the default) WM_NCCALCSIZE gives the whole window to the client area, the UI draws the
+ * border, the title bar and its buttons, and WM_NCHITTEST answers from aui_window_hit, so
+ * that moving, resizing and double-click to maximize are the system's own.
  */
 #if defined(_WIN32)
 
@@ -36,6 +41,7 @@
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
+#define WM_AUI_WINDOW_ACTION (WM_APP + 1) /* wp: AUI_WIN_*, carried out outside a frame */
 
 /* ------------------------------------------------------------------ strings */
 
@@ -304,6 +310,9 @@ static HCURSOR cursor_handle(int c) {
     case AUI_CURSOR_HRESIZE: id = IDC_SIZEWE; break;
     case AUI_CURSOR_HAND: id = IDC_HAND; break;
     case AUI_CURSOR_MOVE: id = IDC_SIZEALL; break;
+    case AUI_CURSOR_VRESIZE: id = IDC_SIZENS; break;
+    case AUI_CURSOR_NESW: id = IDC_SIZENESW; break;
+    case AUI_CURSOR_NWSE: id = IDC_SIZENWSE; break;
     default: break;
     }
     return LoadCursorW(NULL, id);
@@ -430,9 +439,7 @@ static void update_ime(win *w) {
 static void do_frame(win *w) {
     aui_target t;
     aui_irect rects[AUI_MAX_DIRTY];
-    const aui_menu_item *items;
-    int n, mi;
-    float mx, my;
+    int n, action;
     if (!w->bits) return;
     aui_begin(w->ctx, w->w, w->h, w->scale, aui_time());
     if (w->app->frame) w->app->frame(w->ctx, w->app->user);
@@ -446,7 +453,8 @@ static void do_frame(win *w) {
     if (n) present(w, rects, n);
     w->rendered = 1;
     w->frames++;
-    if (aui_theme_get(w->ctx)->dark != w->dark) set_dark_title(w, aui_theme_get(w->ctx)->dark);
+    /* the system's title bar, if there is one, follows the theme */
+    if (w->app->decorated && aui_theme_get(w->ctx)->dark != w->dark) set_dark_title(w, aui_theme_get(w->ctx)->dark);
     if (aui_cursor(w->ctx) != w->cursor) {
         POINT p;
         RECT cr;
@@ -459,27 +467,40 @@ static void do_frame(win *w) {
     update_ime(w);
     if (aui_quit_requested(w->ctx) || (w->app->exit_after_frames > 0 && w->frames >= w->app->exit_after_frames))
         PostMessageW(w->hwnd, WM_CLOSE, 0, 0);
-    /* a native popup menu asked for by the frame: modal, its choice comes back as input */
-    if (aui_ctx_take_menu(w->ctx, &items, &n, &mx, &my)) {
-        HMENU m = CreatePopupMenu();
-        POINT p;
-        for (mi = 0; mi < n; mi++) {
-            wchar_t *lw;
-            if (items[mi].flags & AUI_MENU_SEPARATOR) {
-                AppendMenuW(m, MF_SEPARATOR, 0, NULL);
-                continue;
-            }
-            lw = to_wide(items[mi].label);
-            AppendMenuW(m, MF_STRING | ((items[mi].flags & AUI_MENU_DISABLED) ? MF_GRAYED : 0), (UINT_PTR)(mi + 1), lw ? lw : L"");
-            free(lw);
-        }
-        p.x = (LONG)mx;
-        p.y = (LONG)my;
-        ClientToScreen(w->hwnd, &p);
-        mi = (int)TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN, p.x, p.y, w->hwnd, NULL);
-        DestroyMenu(m);
-        aui_in_menu(w->ctx, mi > 0 && mi <= n ? items[mi - 1].id : -1);
-        w->need_frame = 1;
+    /* minimize, maximize, restore or close from the UI's own title bar buttons: posted, so
+     * that the resulting WM_SIZE does not draw a frame inside this one */
+    action = aui_ctx_take_window_action(w->ctx);
+    if (action) PostMessageW(w->hwnd, WM_AUI_WINDOW_ACTION, (WPARAM)action, 0);
+}
+
+/* the work area of the window's monitor, for a maximized window without system frame */
+static void fit_maximized(HWND h, RECT *r) {
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof mi);
+    mi.cbSize = sizeof mi;
+    if (!GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi)) return;
+    *r = mi.rcWork;
+    /* an auto-hidden taskbar leaves the work area the whole monitor: keep its bottom pixel
+     * free, or it could not be called up by the pointer any more */
+    if (EqualRect(&mi.rcWork, &mi.rcMonitor)) r->bottom -= 1;
+}
+
+static LRESULT hit_test(win *w, HWND h, LPARAM lp) {
+    POINT p;
+    p.x = (short)LOWORD(lp);
+    p.y = (short)HIWORD(lp);
+    ScreenToClient(h, &p);
+    switch (aui_window_hit(w->ctx, (float)p.x, (float)p.y)) {
+    case AUI_HIT_CAPTION: return HTCAPTION;
+    case AUI_HIT_LEFT: return HTLEFT;
+    case AUI_HIT_RIGHT: return HTRIGHT;
+    case AUI_HIT_TOP: return HTTOP;
+    case AUI_HIT_BOTTOM: return HTBOTTOM;
+    case AUI_HIT_TOPLEFT: return HTTOPLEFT;
+    case AUI_HIT_TOPRIGHT: return HTTOPRIGHT;
+    case AUI_HIT_BOTTOMLEFT: return HTBOTTOMLEFT;
+    case AUI_HIT_BOTTOMRIGHT: return HTBOTTOMRIGHT;
+    default: return HTCLIENT;
     }
 }
 
@@ -533,7 +554,35 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         PostQuitMessage(0);
         return 0;
     case WM_ERASEBKGND: return 1;
+    case WM_NCCALCSIZE:
+        if (w->app && !w->app->decorated) {
+            /* the whole window is client area; maximized, exactly the monitor's work area,
+             * not the system's frame-sized overhang past every screen edge */
+            if (IsZoomed(h)) fit_maximized(h, (RECT *)lp); /* rgrc[0] is the first member */
+            return 0;
+        }
+        break;
+    case WM_NCACTIVATE:
+        /* no system frame to repaint for the active or inactive state */
+        if (w->app && !w->app->decorated && !IsIconic(h)) return TRUE;
+        break;
+    case WM_NCPAINT:
+        if (w->app && !w->app->decorated) return 0;
+        break;
+    case WM_NCHITTEST:
+        if (w->app && !w->app->decorated) return hit_test(w, h, lp);
+        break;
+    case WM_AUI_WINDOW_ACTION:
+        switch ((int)wp) {
+        case AUI_WIN_MINIMIZE: ShowWindow(h, SW_MINIMIZE); break;
+        case AUI_WIN_MAXIMIZE: ShowWindow(h, SW_MAXIMIZE); break;
+        case AUI_WIN_RESTORE: ShowWindow(h, SW_RESTORE); break;
+        case AUI_WIN_CLOSE: PostMessageW(h, WM_CLOSE, 0, 0); break;
+        default: break;
+        }
+        return 0;
     case WM_SIZE:
+        if (wp == SIZE_MAXIMIZED || wp == SIZE_RESTORED) ctx->maximized = wp == SIZE_MAXIMIZED;
         if (wp != SIZE_MINIMIZED) {
             make_dib(w, LOWORD(lp), HIWORD(lp));
             w->need_frame = 1;
@@ -693,6 +742,22 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, msg, wp, lp);
 }
 
+/* the window size for the app's logical size at a DPI: the client area, plus the system
+ * frame when there is one */
+static void outer_size(const aui_app *app, DWORD style, DWORD exstyle, UINT dpi, adjust_dpi_fn adjust, int *cx, int *cy) {
+    RECT r;
+    float s = dpi ? (float)dpi / 96.0f : 1.0f;
+    r.left = r.top = 0;
+    r.right = (LONG)((float)(app->width > 0 ? app->width : 1100) * s);
+    r.bottom = (LONG)((float)(app->height > 0 ? app->height : 720) * s);
+    if (app->decorated) {
+        if (adjust) adjust(&r, style, FALSE, exstyle, dpi);
+        else AdjustWindowRectEx(&r, style, FALSE, exstyle);
+    }
+    *cx = r.right - r.left;
+    *cy = r.bottom - r.top;
+}
+
 int aui_run(aui_ctx *ctx, const aui_app *app) {
     win *w = &g_win;
     HMODULE user32 = GetModuleHandleW(L"user32.dll");
@@ -705,12 +770,14 @@ int aui_run(aui_ctx *ctx, const aui_app *app) {
     dpi_sys_fn dpi_sys = NULL;
     adjust_dpi_fn adjust = NULL;
     MSG msg;
+    int cx, cy;
     if (!ctx || !app) return 1;
     memset(w, 0, sizeof *w);
     w->ctx = ctx;
     w->app = app;
     w->ime_on = -1;
-    ctx->native_menus = 1;
+    ctx->decorated = app->decorated != 0;
+    ctx->maximized = 0;
     ctx->plat = w;
     ctx->clip_set = clip_set;
     ctx->clip_get = clip_get;
@@ -735,20 +802,36 @@ int aui_run(aui_ctx *ctx, const aui_app *app) {
     wc.hInstance = GetModuleHandleW(NULL);
     wc.hIcon = LoadIconW(NULL, IDI_APPLICATION);
     wc.lpszClassName = L"AcuensUI";
-    if (!RegisterClassExW(&wc)) return 1;
-    r.left = r.top = 0;
-    r.right = (LONG)((float)(app->width > 0 ? app->width : 1100) * w->scale);
-    r.bottom = (LONG)((float)(app->height > 0 ? app->height : 720) * w->scale);
-    if (adjust) adjust(&r, style, FALSE, exstyle, dpi);
-    else AdjustWindowRectEx(&r, style, FALSE, exstyle);
+    /* a second aui_run in the same process finds the class still registered: fine */
+    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return 1;
+    outer_size(app, style, exstyle, dpi, adjust, &cx, &cy);
     title = to_wide(app->title ? app->title : "Acuens UI");
     w->mem = CreateCompatibleDC(NULL);
     w->hwnd = CreateWindowExW(exstyle, wc.lpszClassName, title ? title : L"Acuens UI", style, CW_USEDEFAULT, CW_USEDEFAULT,
-                              r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
+                              cx, cy, NULL, NULL, wc.hInstance, NULL);
     free(title);
-    if (!w->hwnd) return 1;
+    if (!w->hwnd) {
+        DeleteDC(w->mem);
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+        return 1;
+    }
     w->scale = window_scale(w);
-    set_dark_title(w, aui_theme_get(ctx)->dark);
+    if (w->scale != (float)dpi / 96.0f) { /* opened on a monitor whose DPI is not the system's */
+        int ncx, ncy;
+        outer_size(app, style, exstyle, (UINT)(w->scale * 96.0f + 0.5f), adjust, &ncx, &ncy);
+        SetWindowPos(w->hwnd, NULL, 0, 0, ncx, ncy, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (app->decorated) {
+        set_dark_title(w, aui_theme_get(ctx)->dark);
+    } else {
+        /* the DWM shadow without a white strip, Windows 11's rounded corners (ignored by
+         * Windows 10), and WM_NCCALCSIZE once more now that it answers for the frame */
+        MARGINS m = {0, 0, 0, 1};
+        int pref = 2; /* DWMWCP_ROUND */
+        DwmExtendFrameIntoClientArea(w->hwnd, &m);
+        DwmSetWindowAttribute(w->hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &pref, sizeof pref);
+        SetWindowPos(w->hwnd, NULL, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
     DragAcceptFiles(w->hwnd, TRUE);
     w->timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     if (!w->timer) w->timer = CreateWaitableTimerW(NULL, TRUE, NULL);
@@ -793,9 +876,12 @@ done:
         DeleteObject(w->dib);
     }
     DeleteDC(w->mem);
+    while (PeekMessageW(&msg, NULL, WM_QUIT, WM_QUIT, PM_REMOVE)) {
+    } /* nothing left over for a later aui_run */
+    UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    ctx->plat = NULL;
     ctx->clip_set = NULL;
     ctx->clip_get = NULL;
-    ctx->native_menus = 0;
     return 0;
 }
 
