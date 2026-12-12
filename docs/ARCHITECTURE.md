@@ -1,0 +1,177 @@
+# Acuens UI architecture
+
+Acuens UI is a C99 immediate-mode UI whose widgets never touch a pixel. Every frame they
+append to a flat display list of five frozen primitives; a backend turns the changed parts
+of that list into pixels. Version 1.0 ships one backend, a CPU rasterizer with SIMD
+kernels; a GPU backend can consume the same list without any change to the widgets.
+
+```text
+application  ──  aui_button, aui_vtable, aui_input, aui_sparkline, aui_imageview, aui_icon …   (aui_ui.c)
+                       │  logical units × scale, theme, text layout, fonts (aui_ttf.c)
+                       ▼
+display list  ──  CLIP · RECT · PATH · GLYPH · IMAGE   (aui_cmd.c: plain values, no handles)
+                       │  tile hashes against the previous frame → dirty rectangles
+                       ▼
+backend       ──  CPU rasterizer: scalar reference, SSE2, AVX2 (run time), NEON   (aui_rast.c)
+                       │  BGRA8 or RGBA8 frame, only the dirty rectangles written
+                       ▼
+shell         ──  Win32 DIB + BitBlt · X11 PutImage over a socket · Cocoa CGImage
+```
+
+## 1. The display list
+
+`aui_cmd_list` holds an array of `aui_cmd` (a type and a union) and a pool of points for the
+paths. Commands are zeroed before they are filled, carry no pointer except an image's pixel
+pointer, and are consumed in order. All coordinates are physical pixels, `float` unless
+stated; pixel `(x, y)` covers `[x, x + 1) × [y, y + 1)` and is sampled at its centre
+`(x + 0.5, y + 0.5)`. Colours are `0xRRGGBBAA` with straight alpha; the rasterizer
+premultiplies them once per command. Blending is source-over with exact rounding
+(`div255(v) = (v + 128 + ((v + 128) >> 8)) >> 8`).
+
+| Primitive | Fields | Meaning |
+| --- | --- | --- |
+| `AUI_CMD_CLIP` | `x, y, w, h` (integers) | Every following command is clipped to this rectangle (intersected with the target) until the next `CLIP`. The list starts with the whole target. |
+| `AUI_CMD_RECT` | `x, y, w, h`, `r[4]` (tl, tr, br, bl), `fill`, `stroke`, `stroke_w` | Rounded rectangle. Coverage from the signed distance `d` of the rounded box at each pixel centre: `outer = clamp(0.5 − d)`, `inner = clamp(0.5 − d − stroke_w)`; the fill takes `inner` (or `outer` without a stroke), the stroke `outer − inner`, both blended in one step. The stroke lies inside the rectangle. Radii are clamped to half the shorter side. |
+| `AUI_CMD_PATH` | `pts_off, pts_len`, `width`, `color`, `flags` | A polyline from the point pool. A point whose `x` is `AUI_PATH_MOVE` starts a new subpath. `FILL`: every subpath closed, non-zero winding (clamped), analytic area coverage. `STROKE`: round-capped segments of the given width, coverage `clamp(width/2 + 0.5 − distance)` combined by maximum, so joins never darken. `CLOSED` adds the closing segment to the stroke. |
+| `AUI_CMD_GLYPH` | `x, y` (integers), `u, v, w, h`, `color`, `gen` | Copies a `w × h` rectangle of the A8 atlas at `(u, v)` to `(x, y)` as coverage of `color`. `gen` is the content version of that atlas rectangle: it changes when the atlas reuses the place for another glyph. |
+| `AUI_CMD_IMAGE` | `x, y, w, h`, `sx, sy, sw, sh`, `pixels, img_w, img_h, stride`, `gen`, `radius`, `tint`, `filter`, `flags` | Maps the source rectangle onto the destination: pixel centre `px` samples `u = sx + (px − x) · sw / w` (16.16 fixed point). `NEAREST` takes the source pixel under `u`; `BILINEAR` blends the four around `u − 0.5` with 7-bit weights, premultiplied, clamped to the edge. `REPEAT` wraps the coordinates. `radius` rounds the destination's corners (same SDF as `RECT`); `tint` multiplies every pixel; `gen` must change when the pixels do. |
+
+Bounds are known from the fields alone (paths: their points plus half the width), so a
+backend can cull, bin or batch without executing anything.
+
+## 2. The CPU rasterizer
+
+Every pixel written is a pure function of its coordinates and of the command (and, for
+filled paths, of the left edge of the command's accumulation, which the command and its
+clip fix). No value is carried incrementally across a span. Hence:
+
+* drawing the frame as any set of disjoint rectangles writes exactly the bytes a full
+  draw would (`test_core` checks random partitions at every SIMD level);
+* pixels outside a dirty rectangle are never written.
+
+Kernels (`aui_kernels`): opaque fill, constant blend, blend through an A8 mask, the
+rectangle's fill + stroke blend, premultiplied source blend, the rounded-box SDF of a row,
+and a bilinear row. Each exists as the scalar C99 reference and as SSE2 (x86-64 baseline),
+AVX2 (compiled per function with `__attribute__((target("avx2")))`, chosen at run time with
+CPUID and XGETBV; there is no global `-mavx2`) and NEON (AArch64). The SIMD versions run
+the same integer operations and the same float operations in the same order (no FMA
+contraction: `-ffp-contract=off`), so they agree with the reference to the bit; the tests
+allow 1 LSB. `AUI_SIMD=scalar|sse2|avx2|neon` caps the level.
+
+Interior spans of rectangles are plain fills or constant blends; only the edge and corner
+pixels go through the SDF row kernel. Square roots use `sqrtss` / `fsqrt` (or Newton steps
+in the pure C99 build): the Linux program needs no `libm`.
+
+## 3. Fonts
+
+`aui_ttf.c` reads `.ttf` and `.ttc` files from the system (memory-mapped, never copied):
+the table directory, `head`, `maxp`, `hhea`, `hmtx`, `loca` (16 and 32 bit), `glyf`, `cmap`
+formats 4 and 12, `name` (family names in UTF-16BE or Mac Roman) and `OS/2` (typographic
+metrics when the font asks for them). CFF outlines (`OTTO`) are refused and skipped.
+
+Outlines: quadratic B-splines with implied on-curve points between two off-curve points;
+compound glyphs with offsets, uniform scale, x/y scale and 2 × 2 matrices, at most 8 levels
+deep and 256 components in all (cyclic references end at the limit). Curves are flattened
+into `ceil(sqrt(|p0 − 2p1 + p2| / 0.4))` segments, which keeps the error under 0.1 px.
+
+Rasterization is analytic area coverage (the accumulation method of font-rs): each line
+adds, to every cell it crosses, the exact signed area to its right within that row; a
+prefix sum along the row gives the coverage, `min(1, |sum|)` (non-zero winding). Glyphs
+larger than 512 × 512 or than an atlas band are drawn as filled `PATH` commands instead.
+
+Every read is checked against its table and the file: counts, offsets, lengths, point
+indices, flag repeats, coordinate deltas (int16 overflow), compound depth and the bitmap
+size. `test_core` feeds hundreds of truncated, bit-flipped and hostile variants of a
+synthetic font, of a collection and of the system's fonts, under ASan and UBSan on Linux.
+
+The glyph atlas is A8, 1024 × 1024 (1 MiB), growing once to 2048 × 2048 (4 MiB). It is cut
+into bands of 128 rows with shelf packing inside. When it is full, the band least recently
+used is cleared — never a band a glyph of the current frame came from, so the frame's
+`GLYPH` commands stay valid; if every band is in use, the glyph is drawn as a `PATH`. The
+glyph table has 8192 slots. Glyphs are cached per font, glyph, size (¼ px) and horizontal
+phase (¼ px).
+
+Text: two style stacks (`AUI_FONT_UI`, `AUI_FONT_MONO`) of up to four fonts each, the
+first font containing a code point wins (the other style's stack is the last resort).
+UTF-8 is decoded per RFC 3629 with maximal-subpart replacement by U+FFFD. Tabular digits
+(`AUI_TEXT_TNUM`) give every digit the widest digit's advance, centred. No kerning, no
+OpenType shaping (GSUB / GPOS), no hinting: the glyphs are unhinted, anti-aliased outlines.
+
+## 4. Dirty rectangles
+
+`aui_damage_compute` hashes every command together with the clip in force (FNV-style over
+the command's bytes; paths include their points; glyphs and images their `gen`), mixes the
+hashes in drawing order into the 32 × 32 tiles each command's bounds touch, and compares
+the tiles with those of the previous frame. Changed tiles become rows of runs, runs merge
+downwards, and neighbouring rectangles merge (least wasted area first) until at most 32
+remain. An unchanged frame yields none: no raster, no copy to the screen.
+
+`aui_invalidate` forces a region (content the list cannot see), `aui_invalidate_all` the
+whole frame (size or scale changes do this automatically). With the debug switch the
+redrawn rectangles get a red frame, itself redrawn by the next frame.
+
+Frames are built only on input or when something asked for one (`aui_request_frame`:
+animations, caret blinking, smooth scrolling). Widgets that change state ask for one more
+frame, because widgets drawn earlier in the same frame used the old state; that frame is
+free when nothing changed. A static window takes no CPU at all.
+
+## 5. Platform shells
+
+| | Windows (`aui_plat_win.c`) | Linux (`aui_plat_x11.c`) | macOS (`aui_plat_mac.m`) |
+| --- | --- | --- | --- |
+| Frame | top-down 32 bpp DIB section, `BitBlt` per dirty rectangle | `PutImage` (ZPixmap, depth 24) cut to the server's maximum request length | BGRA buffer as a `CGImage`, `setNeedsDisplayInRect:` |
+| Scale | Per-Monitor DPI v2 (`SetProcessDpiAwarenessContext` loaded at run time), `WM_DPICHANGED` | `Xft.dpi` from `RESOURCE_MANAGER`, `AUI_SCALE` | `backingScaleFactor` |
+| Idle | `MsgWaitForMultipleObjectsEx` with a high-resolution waitable timer | `poll` on the socket | `NSTimer` only when a frame is wanted |
+| Text | UTF-16 surrogate pairs, IME composition, candidate window at the caret (`ImmSetCompositionWindow`, `ImmSetCandidateWindow`) | keysyms (Latin-1, Unicode), no input method | `NSTextInputClient` marked text, `firstRectForCharacterRange:` at the caret |
+| Clipboard | `CF_UNICODETEXT` | `CLIPBOARD` both ways (`UTF8_STRING`, `TARGETS`; no `INCR`) | `NSPasteboard` |
+| Menus, drops | `TrackPopupMenuEx`, `WM_DROPFILES` | menu drawn by the UI, XDND (`text/uri-list`) | `NSMenu`, `NSDraggingDestination` |
+| Title bar | `DWMWA_USE_IMMERSIVE_DARK_MODE` follows the theme | `_NET_WM_NAME` (UTF-8) | `NSAppearance` follows the theme |
+| Links | KERNEL32, USER32, GDI32, IMM32, SHELL32, DWMAPI, C runtime | `libc.so.6` only, GLIBC ≤ 2.34 | Cocoa, CoreGraphics, libobjc, libSystem |
+
+The X11 shell speaks the wire protocol itself: `DISPLAY` as `:N`, `unix:N` or a socket
+path, `/tmp/.X11-unix/XN` then the abstract namespace, MIT-MAGIC-COOKIE-1 from
+`$XAUTHORITY` or `~/.Xauthority` (local family with the host name from `uname`, or a
+wildcard entry). No `_GNU_SOURCE`: newer glibc would redirect symbols past GLIBC_2.34.
+
+## 6. A GPU backend
+
+A GPU backend implements one function, the counterpart of `aui_raster`: walk the list,
+keep the clip as a scissor rectangle, and turn each primitive into instanced quads.
+
+* **Atlas**: upload `aui_atlas(ctx)` as an R8 texture. The atlas only grows (once) or
+  clears bands; re-upload the bands whose glyphs have a `gen` the GPU has not seen.
+* **RECT**: one quad per command, padded by one pixel; the fragment shader evaluates the
+  same rounded-box SDF as `k_rrect_row_c`:
+
+  ```glsl
+  // per instance: rect (x, y, w, h), radii (tl, tr, br, bl), fill, stroke (premultiplied), stroke_w
+  float rbox(vec2 p, vec2 c, vec2 h, vec4 r) {
+      float rad = p.x < c.x ? (p.y < c.y ? r.x : r.w) : (p.y < c.y ? r.y : r.z);
+      vec2 q = abs(p - c) - h + rad;
+      return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rad;
+  }
+  void main() {
+      vec2 p = gl_FragCoord.xy;                 // pixel centre, y down
+      float d = rbox(p, v_rect.xy + v_rect.zw * 0.5, v_rect.zw * 0.5, v_radii);
+      float outer = clamp(0.5 - d, 0.0, 1.0);
+      float inner = v_stroke_w > 0.0 ? clamp(0.5 - d - v_stroke_w, 0.0, 1.0) : outer;
+      o_color = v_fill * inner + v_stroke * (outer - inner);   // premultiplied, blend ONE, ONE_MINUS_SRC_ALPHA
+  }
+  ```
+* **GLYPH**: a quad sampling the atlas with `texelFetch` (no filtering), colour × coverage.
+* **IMAGE**: a quad sampling the image texture (keyed by pixel pointer and `gen`) with
+  nearest or linear filtering, `REPEAT` as the wrap mode, the corner radius through the
+  same SDF, multiplied by `tint`.
+* **PATH**: the CPU coverage of `aui_cover_fill` / the stroke kernel into a small A8
+  texture drawn as a quad, or stencil-then-cover for fills and a capsule SDF per segment
+  (max-blended) for strokes.
+
+The widgets, the layout and the dirty tracking stay as they are: with a GPU the dirty
+rectangles become scissored partial redraws or are simply ignored.
+
+## 7. Memory
+
+At 1920 × 1080 the frame buffer is 7.9 MiB (the shell's), the atlas 1 to 4 MiB, the glyph
+table 192 KiB, the display list about 80 bytes a command (a few hundred KiB for a full
+table), the tile hashes 32 KiB. Font files are mapped: only the pages of the glyphs used
+are resident.

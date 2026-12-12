@@ -1,0 +1,1348 @@
+/*
+ * test_core.c - unit tests of Acuens UI.
+ *
+ *   UTF-8 (RFC 3629, maximal subparts); a synthetic TrueType font and collection built here
+ *   (simple, implied on-curve, compound with scale and 2 x 2 matrix, a cyclic compound, a
+ *   huge glyph, cmap formats 4 and 12, short and long loca), and at least 200 malformed
+ *   variants of it and of the system's fonts, which must fail cleanly (run under ASan and
+ *   UBSan on Linux); analytic coverage against exact areas; every SIMD kernel against the
+ *   scalar reference; partial rasterization equal to full rasterization; dirty tracking;
+ *   the virtual table, text editing with multi-byte characters, IME composition, the image
+ *   viewport, the popup menu, focus traversal, atlas eviction; on Linux, X11 wire encoding.
+ *
+ *   test_core [--fuzz N]     N malformed vectors per seed font (default 400)
+ */
+#include "../src/aui_internal.h"
+
+#include <stdio.h>
+
+static int checks, failures;
+#define CHECK(c, ...)                                         \
+    do {                                                      \
+        checks++;                                             \
+        if (!(c)) {                                           \
+            failures++;                                       \
+            fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); \
+            fprintf(stderr, __VA_ARGS__);                     \
+            fprintf(stderr, "\n");                            \
+        }                                                     \
+    } while (0)
+
+static uint32_t rng = 12345u;
+static uint32_t rnd(void) {
+    rng ^= rng << 13;
+    rng ^= rng >> 17;
+    rng ^= rng << 5;
+    return rng;
+}
+static float rndf(float a, float b) { return a + (b - a) * (float)(rnd() >> 8) / 16777216.0f; }
+
+/* ------------------------------------------------------------------ UTF-8 */
+
+static void test_utf8(void) {
+    static const struct { const char *s; int len, n; uint32_t cp; } v[] = {
+        {"A", 1, 1, 'A'},
+        {"\xC3\xA9", 2, 2, 0xE9},
+        {"\xE4\xB8\xAD", 3, 3, 0x4E2D},
+        {"\xF0\x9F\x98\x80", 4, 4, 0x1F600},
+        {"\xF4\x8F\xBF\xBF", 4, 4, 0x10FFFF},
+        {"\x80", 1, 1, 0xFFFD},             /* lone continuation */
+        {"\xC0\x80", 2, 1, 0xFFFD},         /* overlong lead */
+        {"\xC1\xBF", 2, 1, 0xFFFD},
+        {"\xE0\x80\x80", 3, 1, 0xFFFD},     /* overlong 3-byte: E0 then 80 is not a valid second byte */
+        {"\xED\xA0\x80", 3, 1, 0xFFFD},     /* surrogate */
+        {"\xF4\x90\x80\x80", 4, 1, 0xFFFD}, /* > U+10FFFF */
+        {"\xF5\x80", 2, 1, 0xFFFD},
+        {"\xE4\xB8", 2, 2, 0xFFFD},         /* truncated: the maximal subpart */
+        {"\xE4\x41", 2, 1, 0xFFFD},
+        {"\xF0\x9F\x98\x41", 4, 3, 0xFFFD},
+        {"\xFF", 1, 1, 0xFFFD},
+    };
+    size_t i;
+    uint32_t cp;
+    char b[4];
+    for (i = 0; i < sizeof v / sizeof v[0]; i++) {
+        int n = aui_utf8_decode(v[i].s, v[i].len, &cp);
+        CHECK(n == v[i].n && cp == v[i].cp, "utf8 vector %d: n %d cp %X", (int)i, n, (unsigned)cp);
+    }
+    for (cp = 0; cp <= 0x10FFFF; cp += (cp < 0x3000 ? 1 : 97)) {
+        uint32_t back;
+        int n = aui_utf8_encode(cp, b), m = aui_utf8_decode(b, n, &back);
+        if (cp >= 0xD800 && cp < 0xE000) CHECK(back == 0xFFFD, "surrogate encodes as U+FFFD");
+        else CHECK(m == n && back == cp, "round trip %X", (unsigned)cp);
+    }
+    CHECK(aui_utf8_prev("a\xE4\xB8\xAD", 4) == 1, "prev skips a 3-byte character");
+    CHECK(aui_utf8_next("\xE4\xB8\xAD" "b", 4, 0) == 3, "next skips a 3-byte character");
+}
+
+/* ------------------------------------------------------------------ a synthetic font */
+
+typedef struct buf { uint8_t *p; size_t n, cap; } buf;
+
+static void put(buf *b, const void *d, size_t n) {
+    if (b->n + n > b->cap) {
+        b->cap = (b->n + n) * 2 + 256;
+        b->p = realloc(b->p, b->cap);
+    }
+    memcpy(b->p + b->n, d, n);
+    b->n += n;
+}
+static void u8(buf *b, unsigned v) { uint8_t x = (uint8_t)v; put(b, &x, 1); }
+static void u16(buf *b, unsigned v) { u8(b, v >> 8); u8(b, v & 0xFF); }
+static void u32(buf *b, uint32_t v) { u16(b, v >> 16); u16(b, v & 0xFFFF); }
+static void pad4(buf *b) { while (b->n & 3) u8(b, 0); }
+static void set16(buf *b, size_t at, unsigned v) { b->p[at] = (uint8_t)(v >> 8); b->p[at + 1] = (uint8_t)v; }
+
+/* glyph 0 box with a hole, 1 square, 2 circle of off-curve points, 3 compound, 4 cyclic,
+ * 5 blank, 6 huge, 7 square for U+1F600 */
+static void simple_glyph(buf *g, const int *pts, const int *on, const int *ends, int ncont) {
+    int i, npts = ends[ncont - 1] + 1, minx = 99999, miny = 99999, maxx = -99999, maxy = -99999, px = 0, py = 0;
+    for (i = 0; i < npts; i++) {
+        minx = AUI_MIN(minx, pts[2 * i]);
+        maxx = AUI_MAX(maxx, pts[2 * i]);
+        miny = AUI_MIN(miny, pts[2 * i + 1]);
+        maxy = AUI_MAX(maxy, pts[2 * i + 1]);
+    }
+    u16(g, (unsigned)ncont);
+    u16(g, (unsigned)(int16_t)minx);
+    u16(g, (unsigned)(int16_t)miny);
+    u16(g, (unsigned)(int16_t)maxx);
+    u16(g, (unsigned)(int16_t)maxy);
+    for (i = 0; i < ncont; i++) u16(g, (unsigned)ends[i]);
+    u16(g, 0); /* no instructions */
+    for (i = 0; i < npts; i++) u8(g, on[i] ? 1 : 0); /* long coordinates for every point */
+    for (i = 0; i < npts; i++) { u16(g, (unsigned)(int16_t)(pts[2 * i] - px)); px = pts[2 * i]; }
+    for (i = 0; i < npts; i++) { u16(g, (unsigned)(int16_t)(pts[2 * i + 1] - py)); py = pts[2 * i + 1]; }
+}
+
+static void build_glyphs(buf *glyf, uint32_t *loca) {
+    static const int box[] = {50, 0, 50, 700, 450, 700, 450, 0, 100, 50, 400, 50, 400, 650, 100, 650};
+    static const int box_on[] = {1, 1, 1, 1, 1, 1, 1, 1}, box_end[] = {3, 7};
+    static const int sq[] = {100, 100, 100, 900, 900, 900, 900, 100}, sq_on[] = {1, 1, 1, 1}, sq_end[] = {3};
+    static const int circ[] = {500, 100, 783, 217, 900, 500, 783, 783, 500, 900, 217, 783, 100, 500, 217, 217};
+    static const int circ_on[] = {0, 0, 0, 0, 0, 0, 0, 0}, circ_end[] = {7};
+    static const int huge[] = {-16000, -16000, -16000, 16000, 16000, 16000, 16000, -16000}, huge_end[] = {3};
+    int i;
+    for (i = 0; i < 8; i++) {
+        loca[i] = (uint32_t)glyf->n;
+        switch (i) {
+        case 0: simple_glyph(glyf, box, box_on, box_end, 2); break;
+        case 1: case 7: simple_glyph(glyf, sq, sq_on, sq_end, 1); break;
+        case 2: simple_glyph(glyf, circ, circ_on, circ_end, 1); break;
+        case 3: /* compound: glyph 1 at (+100, 0) scaled 0.5, then glyph 2 through a 2 x 2 matrix */
+            u16(glyf, 0xFFFF);
+            u16(glyf, 0); u16(glyf, 0); u16(glyf, 1000); u16(glyf, 1000);
+            u16(glyf, 0x0001 | 0x0002 | 0x0008 | 0x0020); u16(glyf, 1); u16(glyf, 100); u16(glyf, 0); u16(glyf, 0x2000);
+            u16(glyf, 0x0001 | 0x0002 | 0x0080); u16(glyf, 2); u16(glyf, 0); u16(glyf, 50);
+            u16(glyf, 0x3000); u16(glyf, 0x0400); u16(glyf, 0); u16(glyf, 0x2000);
+            break;
+        case 4: /* refers to itself */
+            u16(glyf, 0xFFFF);
+            u16(glyf, 0); u16(glyf, 0); u16(glyf, 1000); u16(glyf, 1000);
+            u16(glyf, 0x0002); u16(glyf, 4); u8(glyf, 10); u8(glyf, 0);
+            break;
+        case 5: break; /* blank */
+        case 6: simple_glyph(glyf, huge, sq_on, huge_end, 1); break;
+        default: break;
+        }
+        pad4(glyf);
+    }
+    loca[8] = (uint32_t)glyf->n;
+}
+
+/* one face whose table offsets start at base; loca_long: 32-bit loca */
+static void build_face(buf *f, uint32_t base, const char *family, int loca_long) {
+    enum { NT = 9 };
+    static const char *tags[NT] = {"OS/2", "cmap", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "name"};
+    buf t[NT];
+    uint32_t loca[9], off;
+    int i, k;
+    memset(t, 0, sizeof t);
+    build_glyphs(&t[2], loca);
+    /* OS/2 (version 4, typo metrics used) */
+    u16(&t[0], 4);
+    while (t[0].n < 96) u8(&t[0], 0);
+    set16(&t[0], 62, 0x80);    /* USE_TYPO_METRICS */
+    set16(&t[0], 68, 800);     /* sTypoAscender */
+    set16(&t[0], 70, 0x10000 - 200); /* sTypoDescender */
+    set16(&t[0], 72, 100);     /* sTypoLineGap */
+    /* cmap: (3,1) format 4 and (3,10) format 12 */
+    {
+        static const unsigned cps[] = {' ', 'A', 'H', 'O', 'X', 0xC7};
+        static const unsigned gids[] = {5, 1, 6, 2, 4, 3};
+        buf *c = &t[1];
+        int nseg = 7;
+        u16(c, 0); u16(c, 2);
+        u16(c, 3); u16(c, 1); u32(c, 20);
+        u16(c, 3); u16(c, 10); u32(c, 20 + 16 + nseg * 8);
+        u16(c, 4); u16(c, (unsigned)(16 + nseg * 8)); u16(c, 0);
+        u16(c, (unsigned)nseg * 2); u16(c, 8); u16(c, 2); u16(c, (unsigned)nseg * 2 - 8);
+        for (i = 0; i < 6; i++) u16(c, cps[i]);
+        u16(c, 0xFFFF);
+        u16(c, 0);
+        for (i = 0; i < 6; i++) u16(c, cps[i]);
+        u16(c, 0xFFFF);
+        for (i = 0; i < 6; i++) u16(c, (gids[i] - cps[i]) & 0xFFFF);
+        u16(c, 1);
+        for (i = 0; i < 7; i++) u16(c, 0);
+        u16(c, 12); u16(c, 0); u32(c, 16 + 12 * 7); u32(c, 0); u32(c, 7);
+        for (i = 0; i < 6; i++) { u32(c, cps[i]); u32(c, cps[i]); u32(c, gids[i]); }
+        u32(c, 0x1F600); u32(c, 0x1F600); u32(c, 7);
+    }
+    /* head */
+    u32(&t[3], 0x00010000); u32(&t[3], 0); u32(&t[3], 0); u32(&t[3], 0x5F0F3CF5);
+    u16(&t[3], 0); u16(&t[3], 1000);
+    for (i = 0; i < 8; i++) u16(&t[3], 0);
+    u16(&t[3], 0); u16(&t[3], 0); u16(&t[3], 1000); u16(&t[3], 1000);
+    u16(&t[3], 0); u16(&t[3], 8); u16(&t[3], 2);
+    u16(&t[3], loca_long ? 1 : 0); u16(&t[3], 0);
+    /* hhea */
+    u32(&t[4], 0x00010000); u16(&t[4], 900); u16(&t[4], 0x10000 - 250); u16(&t[4], 0);
+    for (i = 0; i < 12; i++) u16(&t[4], 0);
+    u16(&t[4], 8);
+    /* hmtx: advance 1000 except the blank (500) */
+    for (i = 0; i < 8; i++) { u16(&t[5], i == 5 ? 500 : 1000); u16(&t[5], 100); }
+    /* loca */
+    for (i = 0; i < 9; i++) {
+        if (loca_long) u32(&t[6], loca[i]);
+        else u16(&t[6], loca[i] / 2);
+    }
+    /* maxp 0.5 */
+    u32(&t[7], 0x00005000); u16(&t[7], 8);
+    /* name: family (1) in UTF-16BE */
+    {
+        size_t l = strlen(family);
+        u16(&t[8], 0); u16(&t[8], 1); u16(&t[8], 6 + 12);
+        u16(&t[8], 3); u16(&t[8], 1); u16(&t[8], 0x409); u16(&t[8], 1); u16(&t[8], (unsigned)(l * 2)); u16(&t[8], 0);
+        for (i = 0; i < (int)l; i++) u16(&t[8], (unsigned char)family[i]);
+    }
+    /* directory */
+    u32(f, 0x00010000); u16(f, NT); u16(f, 128); u16(f, 3); u16(f, NT * 16 - 128);
+    off = base + 12 + NT * 16;
+    for (i = 0; i < NT; i++) {
+        put(f, tags[i], 4);
+        u32(f, 0);
+        u32(f, off);
+        u32(f, (uint32_t)t[i].n);
+        off += (uint32_t)((t[i].n + 3) & ~(size_t)3);
+    }
+    for (i = 0; i < NT; i++) {
+        put(f, t[i].p, t[i].n);
+        pad4(f);
+        free(t[i].p);
+    }
+    (void)k;
+}
+
+static buf make_ttf(int loca_long) {
+    buf f;
+    memset(&f, 0, sizeof f);
+    build_face(&f, 0, "AuiTest", loca_long);
+    return f;
+}
+
+static buf make_ttc(void) {
+    buf f, a, b;
+    memset(&f, 0, sizeof f);
+    memset(&a, 0, sizeof a);
+    memset(&b, 0, sizeof b);
+    build_face(&a, 20, "AuiTest", 1);
+    build_face(&b, 20 + (uint32_t)a.n, "AuiTest Two", 0);
+    put(&f, "ttcf", 4);
+    u32(&f, 0x00010000);
+    u32(&f, 2);
+    u32(&f, 20);
+    u32(&f, 20 + (uint32_t)a.n);
+    put(&f, a.p, a.n);
+    put(&f, b.p, b.n);
+    free(a.p);
+    free(b.p);
+    return f;
+}
+
+static float coverage_sum(const aui_glyph_bitmap *bm) {
+    float s = 0;
+    int i;
+    for (i = 0; i < bm->w * bm->h; i++) s += (float)bm->a8[i] / 255.0f;
+    return s;
+}
+
+static void test_font(void) {
+    aui_font f;
+    aui_scratch s;
+    aui_glyph_bitmap bm;
+    int lo, r, n;
+    char fam[64];
+    memset(&s, 0, sizeof s);
+    for (lo = 0; lo < 2; lo++) {
+        buf b = make_ttf(lo);
+        r = aui_ttf_open(&f, b.p, b.n, 0, NULL);
+        CHECK(r == 0, "synthetic font opens (loca %s): %d", lo ? "long" : "short", r);
+        if (r) { free(b.p); continue; }
+        CHECK(f.upem == 1000 && f.nglyphs == 8 && f.ascender == 800 && f.descender == -200, "head, maxp, OS/2 typo metrics");
+        CHECK(!strcmp(f.info.family, "AuiTest"), "family from name: %s", f.info.family);
+        CHECK(aui_ttf_glyph(&f, 'A') == 1 && aui_ttf_glyph(&f, 'O') == 2 && aui_ttf_glyph(&f, 0xC7) == 3, "cmap lookups");
+        CHECK(aui_ttf_glyph(&f, 0x1F600) == 7, "cmap format 12 reaches U+1F600");
+        CHECK(aui_ttf_glyph(&f, 'B') == 0 && aui_ttf_glyph(&f, 0x10FFFF) == 0, "missing code points give 0");
+        CHECK(aui_ttf_advance(&f, 5) == 500 && aui_ttf_advance(&f, 1) == 1000, "hmtx");
+        /* square 100..900 of 1000 at 100 px: 80 x 80 px fully covered */
+        r = aui_ttf_raster(&f, 1, 100, 0, &bm, &s);
+        CHECK(r == 0 && bm.w == 80 && bm.h == 80 && bm.left == 10 && bm.top == -90, "square bitmap %dx%d at %d,%d", bm.w, bm.h, bm.left, bm.top);
+        CHECK(r == 0 && bm.a8 && bm.a8[0] == 255 && bm.a8[80 * 80 - 1] == 255 && coverage_sum(&bm) > 6399.0f, "square fully covered");
+        free(bm.a8);
+        /* subpixel offset 0.5: edges half covered */
+        r = aui_ttf_raster(&f, 1, 100, 0.5f, &bm, &s);
+        CHECK(r == 0 && bm.w == 81 && bm.a8[40 * 81] >= 127 && bm.a8[40 * 81] <= 128 && bm.a8[40 * 81 + 80] >= 127,
+              "half-pixel edges: %d", r == 0 ? bm.a8[40 * 81] : -1);
+        free(bm.a8);
+        /* box with a hole: the hole stays empty (non-zero winding with opposite contours) */
+        r = aui_ttf_raster(&f, 0, 100, 0, &bm, &s);
+        CHECK(r == 0 && bm.a8[(bm.h / 2) * bm.w + bm.w / 2] == 0 && bm.a8[(bm.h / 2) * bm.w + 1] == 255, "contour hole");
+        free(bm.a8);
+        /* an octagon of off-curve points: quadratic splines through the implied midpoints, a
+         * near-circle of radius about 37 px, inside the octagon's 40 px corners */
+        r = aui_ttf_raster(&f, 2, 100, 0, &bm, &s);
+        CHECK(r == 0 && coverage_sum(&bm) > 3.14159f * 36 * 36 && coverage_sum(&bm) < 3.14159f * 38 * 38,
+              "implied on-curve points: area %.1f", r == 0 ? (double)coverage_sum(&bm) : -1.0);
+        free(bm.a8);
+        /* compound */
+        n = aui_ttf_outline(&f, 3, 0.1f, 0, &s.segs, &s.seg_cap);
+        CHECK(n > 4, "compound glyph outline: %d segments", n);
+        r = aui_ttf_raster(&f, 3, 100, 0, &bm, &s);
+        /* square scaled 0.5 at +100: x 15..55; the near-circle (x 130..870) through x' = 0.75 x:
+         * x 9.75..65.25 px */
+        CHECK(r == 0 && bm.left >= 9 && bm.left <= 10 && bm.left + bm.w >= 65 && bm.left + bm.w <= 67,
+              "compound raster %d (%dx%d at %d)", r, bm.w, bm.h, bm.left);
+        free(bm.a8);
+        /* cyclic compound: refused at the depth limit */
+        n = aui_ttf_outline(&f, 4, 0.1f, 0, &s.segs, &s.seg_cap);
+        CHECK(n < 0, "cyclic compound refused (%d)", n);
+        /* huge glyph: too big for a bitmap, still an outline */
+        r = aui_ttf_raster(&f, 6, 100, 0, &bm, &s);
+        CHECK(r < 0 && !bm.a8, "huge glyph refused as a bitmap");
+        CHECK(aui_ttf_outline(&f, 6, 0.01f, 0, &s.segs, &s.seg_cap) == 4, "huge glyph outline");
+        /* blank */
+        r = aui_ttf_raster(&f, 5, 100, 0, &bm, &s);
+        CHECK(r == 0 && bm.w == 0 && !bm.a8, "blank glyph");
+        free(b.p);
+    }
+    {
+        buf c = make_ttc();
+        CHECK(aui_ttf_faces(c.p, c.n) == 2, "collection: 2 faces");
+        CHECK(aui_ttf_family(c.p, c.n, 1, fam, sizeof fam) == 0 && !strcmp(fam, "AuiTest Two"), "second face family %s", fam);
+        r = aui_ttf_open(&f, c.p, c.n, -1, "auitest two");
+        CHECK(r == 0 && f.info.face == 1, "face chosen by family name (case-insensitive)");
+        r = aui_ttf_open(&f, c.p, c.n, 1, NULL);
+        CHECK(r == 0 && !f.loca_long && aui_ttf_glyph(&f, 'A') == 1, "second face, short loca");
+        r = aui_ttf_open(&f, c.p, c.n, 2, NULL);
+        CHECK(r < 0, "face index out of range refused");
+        free(c.p);
+    }
+    aui_scratch_free(&s);
+}
+
+/* ------------------------------------------------------------------ fuzzing */
+
+static long fuzz_vectors, fuzz_opened;
+
+static void exercise(const uint8_t *d, size_t n, aui_scratch *s) {
+    static const uint32_t cps[] = {'A', 'O', 0xC7, 'X', 'H', ' ', 0x6C38, 0x1F600, 0x10FFFF, 0xFFFF, 0};
+    int faces = aui_ttf_faces(d, n), face;
+    if (faces > 3) faces = 3;
+    for (face = 0; face < (faces ? faces : 1); face++) {
+        aui_font f;
+        uint32_t g;
+        size_t k;
+        if (aui_ttf_open(&f, d, n, face, NULL)) continue;
+        fuzz_opened++;
+        for (k = 0; k < sizeof cps / sizeof cps[0]; k++) aui_ttf_glyph(&f, cps[k]);
+        for (g = 0; g < (uint32_t)AUI_MIN(f.nglyphs, 24); g++) {
+            aui_glyph_bitmap bm;
+            aui_ttf_advance(&f, g);
+            if (!aui_ttf_raster(&f, g, 16, 0.25f, &bm, s)) free(bm.a8);
+            if (!aui_ttf_raster(&f, g, 300, 0, &bm, s)) free(bm.a8);
+        }
+    }
+}
+
+/* every vector lives in its own exact-size heap block: ASan sees the slightest over-read */
+static void run_vector(const uint8_t *seed, size_t n, aui_scratch *s, int kind) {
+    uint8_t *d = malloc(n ? n : 1);
+    size_t i;
+    if (!d) return;
+    memcpy(d, seed, n);
+    switch (kind) {
+    /* (random numbers are drawn into variables first: AUI_MIN evaluates its arguments twice) */
+    case 0: { /* random byte flips */
+        size_t flips = 1 + rnd() % 8;
+        for (i = 0; i < flips; i++) d[rnd() % n] ^= (uint8_t)(1 + rnd() % 255);
+        break;
+    }
+    case 1: { /* extreme 16/32-bit values at random aligned places */
+        size_t words = 1 + rnd() % 4;
+        for (i = 0; i < words; i++) {
+            size_t at = (rnd() % (n / 2)) * 2;
+            uint32_t v = (rnd() & 1) ? 0xFFFFFFFFu : (rnd() & 1) ? 0x7FFFFFFFu : 0x80000000u;
+            if (at + 4 <= n) memcpy(d + at, &v, 4);
+        }
+        break;
+    }
+    case 2: { /* a random window of garbage */
+        size_t at = rnd() % n, want = 1 + rnd() % 64, len = AUI_MIN(n - at, want);
+        for (i = 0; i < len; i++) d[at + i] = (uint8_t)rnd();
+        break;
+    }
+    default: break;
+    }
+    exercise(d, n, s);
+    free(d);
+    fuzz_vectors++;
+}
+
+static void fuzz_seed(const uint8_t *seed, size_t n, int count, aui_scratch *s) {
+    int i;
+    for (i = 0; i < count; i++) {
+        if (i % 4 == 3) { /* truncation */
+            size_t len = (size_t)((uint64_t)n * (uint64_t)(i + 1) / (uint64_t)(count + 1));
+            uint8_t *d = malloc(len ? len : 1);
+            if (!d) continue;
+            memcpy(d, seed, len);
+            exercise(d, len, s);
+            free(d);
+            fuzz_vectors++;
+        } else {
+            run_vector(seed, n, s, i % 4);
+        }
+    }
+}
+
+static void test_fuzz(int count) {
+    aui_scratch s;
+    buf a = make_ttf(1), b = make_ttf(0), c = make_ttc();
+    char paths[8][AUI_PATH_MAX];
+    int n, i, seeds = 3;
+    memset(&s, 0, sizeof s);
+    rng = 0xC0FFEEu;
+    fuzz_seed(a.p, a.n, count, &s);
+    fuzz_seed(b.p, b.n, count, &s);
+    fuzz_seed(c.p, c.n, count, &s);
+    /* targeted vectors: hostile counts and offsets in the directory, loca and glyphs */
+    {
+        static const size_t spots[] = {4, 5, 12 + 8, 12 + 12, 12 + 16 * 2 + 12, 12 + 16 * 6 + 8};
+        size_t k;
+        for (k = 0; k < sizeof spots / sizeof spots[0]; k++) {
+            uint8_t *d = malloc(a.n);
+            memcpy(d, a.p, a.n);
+            memset(d + spots[k], 0xFF, 2);
+            exercise(d, a.n, &s);
+            free(d);
+            fuzz_vectors++;
+        }
+    }
+    /* the system's own fonts, the small ones, as seeds */
+    n = aui_plat_font_candidates(AUI_FONT_UI, paths, 8);
+    for (i = 0; i < n && seeds < 5; i++) {
+        aui_mapped m;
+        if (aui_plat_map(paths[i], &m)) continue;
+        if (m.size <= 4u * 1024 * 1024) {
+            fuzz_seed(m.data, m.size, count / 2, &s);
+            seeds++;
+        }
+        aui_plat_unmap(&m);
+    }
+    printf("fuzz: %ld malformed font vectors from %d seed fonts (%ld opened and exercised): no crash\n", fuzz_vectors,
+           seeds, fuzz_opened);
+    CHECK(fuzz_vectors >= 200, "at least 200 malformed vectors (%ld)", fuzz_vectors);
+    free(a.p);
+    free(b.p);
+    free(c.p);
+    aui_scratch_free(&s);
+}
+
+/* ------------------------------------------------------------------ coverage */
+
+static void test_coverage(void) {
+    aui_seg sq[4];
+    uint8_t out[16 * 16];
+    float acc[16 * 16];
+    int x, y, ok = 1;
+    /* rectangle from (2.25, 3.5) to (9.75, 7.0): exact area per pixel */
+    float x0 = 2.25f, y0 = 3.5f, x1 = 9.75f, y1 = 7.0f;
+    sq[0].x0 = x0; sq[0].y0 = y0; sq[0].x1 = x1; sq[0].y1 = y0;
+    sq[1].x0 = x1; sq[1].y0 = y0; sq[1].x1 = x1; sq[1].y1 = y1;
+    sq[2].x0 = x1; sq[2].y0 = y1; sq[2].x1 = x0; sq[2].y1 = y1;
+    sq[3].x0 = x0; sq[3].y0 = y1; sq[3].x1 = x0; sq[3].y1 = y0;
+    aui_cover_fill(sq, 4, 0, 0, 16, 16, out, 16, acc);
+    for (y = 0; y < 16; y++)
+        for (x = 0; x < 16; x++) {
+            float cx = AUI_MAX(0.0f, AUI_MIN((float)x + 1, x1) - AUI_MAX((float)x, x0));
+            float cy = AUI_MAX(0.0f, AUI_MIN((float)y + 1, y1) - AUI_MAX((float)y, y0));
+            int want = (int)(cx * cy * 255.0f + 0.5f), got = out[y * 16 + x];
+            if (got < want - 1 || got > want + 1) ok = 0;
+        }
+    CHECK(ok, "rectangle coverage equals the exact area of every pixel");
+    /* a triangle: the coverage sums to its area */
+    {
+        aui_seg t[3];
+        float sum = 0;
+        t[0].x0 = 1.3f; t[0].y0 = 1.1f; t[0].x1 = 14.2f; t[0].y1 = 4.7f;
+        t[1].x0 = 14.2f; t[1].y0 = 4.7f; t[1].x1 = 5.5f; t[1].y1 = 14.9f;
+        t[2].x0 = 5.5f; t[2].y0 = 14.9f; t[2].x1 = 1.3f; t[2].y1 = 1.1f;
+        aui_cover_fill(t, 3, 0, 0, 16, 16, out, 16, acc);
+        for (x = 0; x < 256; x++) sum += (float)out[x] / 255.0f;
+        {
+            float area = 0.5f * aui_absf((14.2f - 1.3f) * (14.9f - 1.1f) - (5.5f - 1.3f) * (4.7f - 1.1f));
+            CHECK(aui_absf(sum - area) < 0.6f, "triangle coverage %.3f vs area %.3f", (double)sum, (double)area);
+        }
+    }
+    /* rows asked for separately give the same bytes as all rows at once */
+    {
+        uint8_t part[16 * 16];
+        aui_seg t[3];
+        t[0].x0 = -5; t[0].y0 = 0.3f; t[0].x1 = 30; t[0].y1 = 9.1f;
+        t[1].x0 = 30; t[1].y0 = 9.1f; t[1].x1 = 3; t[1].y1 = 15.6f;
+        t[2].x0 = 3; t[2].y0 = 15.6f; t[2].x1 = -5; t[2].y1 = 0.3f;
+        aui_cover_fill(t, 3, 0, 0, 16, 16, out, 16, acc);
+        for (y = 0; y < 16; y += 5) aui_cover_fill(t, 3, 0, y, 16, AUI_MIN(5, 16 - y), part + y * 16, 16, acc);
+        CHECK(!memcmp(out, part, sizeof out), "coverage independent of the rows requested");
+        aui_cover_fill(t, 3, 0, 0, 9, 16, part, 16, acc);
+        for (y = 0, ok = 1; y < 16; y++) ok &= !memcmp(out + y * 16, part + y * 16, 9);
+        CHECK(ok, "coverage independent of the columns requested");
+    }
+}
+
+/* ------------------------------------------------------------------ SIMD kernels */
+
+static void test_kernels(void) {
+    const aui_kernels *ref = aui_kernels_for(AUI_SIMD_SCALAR);
+    int lvl, iter, tested = 0;
+    uint32_t d0[80], d1[80], src[80];
+    uint8_t m0[80], m1[80], f0[80], f1[80], s0[80], s1[80], img[16 * 16 * 4];
+    for (lvl = 1; lvl <= 3; lvl++) {
+        const aui_kernels *k = aui_kernels_for(lvl);
+        int maxd = 0;
+        if (!k) continue;
+        tested++;
+        for (iter = 0; iter < 3000; iter++) {
+            int n = 1 + (int)(rnd() % 67), i, kind = iter % 7;
+            uint32_t c = rnd(), c2 = rnd();
+            aui_rrect_params p;
+            for (i = 0; i < 80; i++) {
+                d0[i] = d1[i] = rnd() | 0xFF000000u;
+                src[i] = rnd();
+                m0[i] = (uint8_t)(rnd() % 4 == 0 ? 0 : rnd() % 4 == 0 ? 255 : rnd());
+                m1[i] = (uint8_t)rnd();
+            }
+            for (i = 0; i < 80; i++) { /* premultiplied sources */
+                uint32_t a = src[i] >> 24, r = 0;
+                int ch;
+                for (ch = 0; ch < 24; ch += 8) r |= aui_div255(((src[i] >> ch) & 0xFF) * a) << ch;
+                src[i] = r | a << 24;
+            }
+            c = aui_pack_premul(c, 0);
+            c2 = aui_pack_premul(c2, 0);
+            switch (kind) {
+            case 0: ref->fill(d0, n, c); k->fill(d1, n, c); break;
+            case 1: ref->blend(d0, n, c); k->blend(d1, n, c); break;
+            case 2: ref->blend_mask(d0, m0, n, c); k->blend_mask(d1, m0, n, c); break;
+            case 3: { /* coverage pairs that sum to at most 255, as the rect kernel makes them */
+                for (i = 0; i < 80; i++) m1[i] = (uint8_t)(m1[i] % (256 - m0[i]));
+                ref->blend_mask2(d0, m0, m1, n, c, c2);
+                k->blend_mask2(d1, m0, m1, n, c, c2);
+                break;
+            }
+            case 4: ref->blend_src(d0, src, (iter & 8) ? m0 : NULL, n); k->blend_src(d1, src, (iter & 8) ? m0 : NULL, n); break;
+            case 5:
+                p.cx = rndf(-20, 100);
+                p.cy = rndf(-20, 60);
+                p.hw = rndf(0.5f, 60);
+                p.hh = rndf(0.5f, 40);
+                for (i = 0; i < 4; i++) p.r[i] = rndf(0, AUI_MIN(p.hw, p.hh));
+                p.sw = (iter & 16) ? rndf(0, 4) : 0;
+                {
+                    int x0 = (int)rndf(-30, 90);
+                    float py = rndf(-10, 50);
+                    memset(f0, 0, sizeof f0); memset(f1, 0, sizeof f1); memset(s0, 0, sizeof s0); memset(s1, 0, sizeof s1);
+                    ref->rrect_row(f0, s0, x0, n, py, &p);
+                    k->rrect_row(f1, s1, x0, n, py, &p);
+                    for (i = 0; i < n; i++) {
+                        int e = AUI_MAX(abs((int)f0[i] - (int)f1[i]), p.sw > 0 ? abs((int)s0[i] - (int)s1[i]) : 0);
+                        if (e > maxd) maxd = e;
+                    }
+                }
+                break;
+            default: {
+                int64_t u = (int64_t)(rndf(-8, 24) * 65536), du = (int64_t)(rndf(0.05f, 3) * 65536), v = (int64_t)(rndf(-4, 20) * 65536);
+                for (i = 0; i < (int)sizeof img; i++) img[i] = (uint8_t)rnd();
+                ref->bilinear_row(d0, img, 64, 16, 16, u, du, v, n, iter & 1);
+                k->bilinear_row(d1, img, 64, 16, 16, u, du, v, n, iter & 1);
+                break;
+            }
+            }
+            for (i = 0; i < 80; i++) {
+                int ch;
+                for (ch = 0; ch < 32; ch += 8) {
+                    int e = abs((int)((d0[i] >> ch) & 0xFF) - (int)((d1[i] >> ch) & 0xFF));
+                    if (e > maxd) maxd = e;
+                }
+            }
+        }
+        CHECK(maxd <= 1, "%s kernels within 1 LSB of the scalar reference (max %d)", aui_simd_name(lvl), maxd);
+        printf("simd: %s against the scalar reference, 3000 random spans of every kernel: max difference %d LSB\n",
+               aui_simd_name(lvl), maxd);
+    }
+    if (!tested) printf("simd: scalar build, no SIMD kernels to compare\n");
+}
+
+/* ------------------------------------------------------------------ rasterization */
+
+static uint8_t g_img[32 * 24 * 4];
+
+static void random_scene(aui_cmd_list *cl, int w, int h, const aui_atlas_view *atlas) {
+    int i, k;
+    for (i = 0; i < 60; i++) {
+        int kind = (int)(rnd() % 5);
+        if (kind == 0 || kind == 4) {
+            aui_cmd_rect r;
+            memset(&r, 0, sizeof r);
+            r.x = rndf(-20, (float)w);
+            r.y = rndf(-20, (float)h);
+            r.w = rndf(1, 120);
+            r.h = rndf(1, 90);
+            for (k = 0; k < 4; k++) r.r[k] = rndf(0, 30);
+            r.fill = rnd();
+            r.stroke = (rnd() & 1) ? rnd() : 0;
+            r.stroke_w = rndf(0, 3);
+            aui_cmd_add_rect(cl, &r);
+        } else if (kind == 1) {
+            aui_vec2 p[12];
+            int n = 2 + (int)(rnd() % 10);
+            for (k = 0; k < n; k++) {
+                p[k].x = rndf(-10, (float)w + 10);
+                p[k].y = rndf(-10, (float)h + 10);
+            }
+            if (n > 5 && (rnd() & 1)) p[3].x = AUI_PATH_MOVE;
+            aui_cmd_add_path(cl, p, (uint32_t)n, rndf(0.5f, 5), rnd(), (uint32_t)(1 + rnd() % 7));
+        } else if (kind == 2) {
+            aui_cmd_image im;
+            memset(&im, 0, sizeof im);
+            im.x = rndf(-30, (float)w);
+            im.y = rndf(-30, (float)h);
+            im.w = rndf(4, 160);
+            im.h = rndf(4, 120);
+            im.sx = rndf(-2, 10);
+            im.sy = rndf(-2, 8);
+            im.sw = rndf(1, 32);
+            im.sh = rndf(1, 24);
+            im.pixels = g_img;
+            im.img_w = 32;
+            im.img_h = 24;
+            im.stride = 32 * 4;
+            im.radius = (rnd() & 1) ? rndf(0, 20) : 0;
+            im.tint = (rnd() & 1) ? 0xFFFFFFFFu : rnd();
+            im.filter = (uint8_t)(rnd() & 1);
+            im.flags = (uint8_t)((rnd() % 3 == 0) ? AUI_IMAGE_REPEAT : 0);
+            aui_cmd_add_image(cl, &im);
+        } else if (atlas) {
+            aui_cmd_glyph g;
+            memset(&g, 0, sizeof g);
+            g.x = (int)rndf(-20, (float)w);
+            g.y = (int)rndf(-20, (float)h);
+            g.u = (uint16_t)(rnd() % 200);
+            g.v = (uint16_t)(rnd() % 200);
+            g.w = (uint16_t)(1 + rnd() % 40);
+            g.h = (uint16_t)(1 + rnd() % 40);
+            g.color = rnd();
+            aui_cmd_add_glyph(cl, &g);
+        }
+        if (rnd() % 9 == 0) {
+            aui_irect c;
+            c.x = (int)rndf(-10, (float)w / 2);
+            c.y = (int)rndf(-10, (float)h / 2);
+            c.w = (int)rndf(10, (float)w);
+            c.h = (int)rndf(10, (float)h);
+            aui_cmd_add_clip(cl, c);
+        }
+    }
+}
+
+static void test_raster(void) {
+    enum { W = 237, H = 151 };
+    static uint8_t full[W * H * 4], tiled[W * H * 4], atlas_px[256 * 256];
+    aui_cmd_list cl;
+    aui_target t;
+    aui_atlas_view av;
+    aui_scratch s;
+    int i, scene, x, y, same = 1, lvl;
+    for (i = 0; i < (int)sizeof g_img; i++) g_img[i] = (uint8_t)rnd();
+    for (i = 0; i < (int)sizeof atlas_px; i++) atlas_px[i] = (uint8_t)rnd();
+    av.a8 = atlas_px;
+    av.w = av.h = av.stride = 256;
+    memset(&s, 0, sizeof s);
+    t.w = W;
+    t.h = H;
+    t.stride = W * 4;
+    for (lvl = 0; lvl <= 3; lvl++) {
+        if (lvl && aui_simd_set(lvl) != lvl) continue;
+        if (!lvl) aui_simd_set(AUI_SIMD_SCALAR);
+        for (scene = 0; scene < 30; scene++) {
+            aui_irect all;
+            aui_cmd_init(&cl);
+            random_scene(&cl, W, H, &av);
+            t.format = scene & 1 ? AUI_PIX_RGBA8 : AUI_PIX_BGRA8;
+            memset(full, 0x40, sizeof full);
+            memset(tiled, 0x40, sizeof tiled);
+            all.x = all.y = 0;
+            all.w = W;
+            all.h = H;
+            t.pixels = full;
+            aui_raster_ex(&t, &cl, &av, all, NULL, &s);
+            /* the same frame drawn as a random partition of rectangles */
+            t.pixels = tiled;
+            for (y = 0; y < H;) {
+                int th = 1 + (int)(rnd() % 40);
+                for (x = 0; x < W;) {
+                    aui_irect r;
+                    int tw = 1 + (int)(rnd() % 50);
+                    r.x = x;
+                    r.y = y;
+                    r.w = AUI_MIN(tw, W - x);
+                    r.h = AUI_MIN(th, H - y);
+                    aui_raster_ex(&t, &cl, &av, r, NULL, &s);
+                    x += tw;
+                }
+                y += th;
+            }
+            if (memcmp(full, tiled, sizeof full)) same = 0;
+            aui_cmd_free(&cl);
+        }
+    }
+    aui_simd_set(aui_simd_best());
+    CHECK(same, "any partition into dirty rectangles draws exactly the bytes of a full frame (every SIMD level)");
+    /* known pixels: an opaque rectangle, a nearest 2x image, the transparent outside */
+    {
+        uint8_t px[8 * 8 * 4], im[2 * 2 * 4] = {255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 0};
+        aui_cmd_rect r;
+        aui_cmd_image m;
+        aui_irect all;
+        memset(px, 0, sizeof px);
+        t.pixels = px;
+        t.w = t.h = 8;
+        t.stride = 32;
+        t.format = AUI_PIX_RGBA8;
+        all.x = all.y = 0;
+        all.w = all.h = 8;
+        aui_cmd_init(&cl);
+        memset(&r, 0, sizeof r);
+        r.x = 1;
+        r.y = 1;
+        r.w = 3;
+        r.h = 2;
+        r.fill = 0x102030FFu;
+        aui_cmd_add_rect(&cl, &r);
+        memset(&m, 0, sizeof m);
+        m.x = 4;
+        m.y = 4;
+        m.w = 4;
+        m.h = 4;
+        m.sw = m.sh = 2;
+        m.pixels = im;
+        m.img_w = m.img_h = 2;
+        m.stride = 8;
+        m.tint = 0xFFFFFFFFu;
+        aui_cmd_add_image(&cl, &m);
+        aui_raster_ex(&t, &cl, NULL, all, NULL, &s);
+        CHECK(px[(1 * 8 + 1) * 4] == 0x10 && px[(1 * 8 + 1) * 4 + 2] == 0x30 && px[(2 * 8 + 3) * 4 + 1] == 0x20, "opaque rectangle pixels");
+        CHECK(px[0] == 0 && px[(3 * 8 + 1) * 4] == 0, "nothing outside the rectangle");
+        CHECK(px[(4 * 8 + 4) * 4] == 255 && px[(4 * 8 + 5) * 4] == 255 && px[(4 * 8 + 6) * 4 + 1] == 255 && px[(6 * 8 + 4) * 4 + 2] == 255,
+              "nearest 2x image");
+        CHECK(px[(7 * 8 + 7) * 4 + 3] == 0, "a transparent image pixel leaves the target");
+        aui_cmd_free(&cl);
+    }
+    aui_scratch_free(&s);
+}
+
+/* ------------------------------------------------------------------ dirty tracking */
+
+static void test_damage(void) {
+    enum { W = 300, H = 200 };
+    static uint8_t a[W * H * 4], b[W * H * 4], inc[W * H * 4];
+    aui_damage *d = aui_damage_create();
+    aui_cmd_list cl;
+    aui_cmd_rect r;
+    aui_target t;
+    aui_irect rects[16], all;
+    int n, k, i, outside_same = 1;
+    uint64_t h1;
+    all.x = all.y = 0;
+    all.w = W;
+    all.h = H;
+    aui_cmd_init(&cl);
+    memset(&r, 0, sizeof r);
+    r.w = W;
+    r.h = H;
+    r.fill = 0xfaf8f4FFu;
+    aui_cmd_add_rect(&cl, &r);
+    r.x = 40.5f;
+    r.y = 30;
+    r.w = 80;
+    r.h = 40;
+    r.r[0] = r.r[1] = r.r[2] = r.r[3] = 8;
+    r.fill = 0xa84c12FFu;
+    aui_cmd_add_rect(&cl, &r);
+    r.x = 200;
+    r.y = 120;
+    r.fill = 0x3f6b3aFFu;
+    aui_cmd_add_rect(&cl, &r);
+    n = aui_damage_compute(d, &cl, W, H, rects, 16);
+    CHECK(n >= 1 && rects[0].w == W && rects[0].h == H, "first frame: everything dirty");
+    h1 = aui_damage_frame_hash(d);
+    t.pixels = a;
+    t.w = W;
+    t.h = H;
+    t.stride = W * 4;
+    t.format = AUI_PIX_BGRA8;
+    aui_raster(&t, &cl, NULL, all);
+    memcpy(inc, a, sizeof a);
+    n = aui_damage_compute(d, &cl, W, H, rects, 16);
+    CHECK(n == 0 && aui_damage_frame_hash(d) == h1, "same list: 0 dirty rectangles, same frame hash");
+    /* change the second rectangle's colour */
+    cl.cmds[1].u.rect.fill = 0xa3321fFFu;
+    n = aui_damage_compute(d, &cl, W, H, rects, 16);
+    CHECK(n >= 1 && aui_damage_frame_hash(d) != h1, "changed rectangle: dirty (%d)", n);
+    for (k = 0; k < n; k++) {
+        CHECK(rects[k].x <= 40 && rects[k].y <= 30 && rects[k].x + rects[k].w >= 121 && rects[k].y + rects[k].h >= 70 &&
+                  rects[k].w * rects[k].h < W * H / 2,
+              "dirty rectangle covers the change only: %d,%d %dx%d", rects[k].x, rects[k].y, rects[k].w, rects[k].h);
+        t.pixels = inc;
+        aui_raster(&t, &cl, NULL, rects[k]);
+    }
+    t.pixels = b;
+    aui_raster(&t, &cl, NULL, all);
+    CHECK(!memcmp(inc, b, sizeof b), "incremental redraw equals the full redraw");
+    for (i = 0; i < W * H; i++) {
+        int x = i % W, y = i / W, in = 0;
+        for (k = 0; k < n; k++) in |= x >= rects[k].x && x < rects[k].x + rects[k].w && y >= rects[k].y && y < rects[k].y + rects[k].h;
+        if (!in && memcmp(a + i * 4, inc + i * 4, 4)) outside_same = 0;
+    }
+    CHECK(outside_same, "pixels outside the dirty rectangles are byte for byte unchanged");
+    /* invalidation and glyph content versions */
+    {
+        aui_irect f;
+        aui_cmd_glyph g;
+        f.x = 250;
+        f.y = 10;
+        f.w = 5;
+        f.h = 5;
+        aui_damage_invalidate(d, f);
+        n = aui_damage_compute(d, &cl, W, H, rects, 16);
+        CHECK(n == 1 && rects[0].x <= 250 && rects[0].x + rects[0].w >= 255, "aui_damage_invalidate forces a region");
+        memset(&g, 0, sizeof g);
+        g.x = 10;
+        g.y = 150;
+        g.w = g.h = 12;
+        g.gen = 1;
+        aui_cmd_add_glyph(&cl, &g);
+        aui_damage_compute(d, &cl, W, H, rects, 16);
+        cl.cmds[cl.count - 1].u.glyph.gen = 2; /* same rectangle of the atlas, new content */
+        n = aui_damage_compute(d, &cl, W, H, rects, 16);
+        CHECK(n == 1 && rects[0].y <= 150, "a new atlas content version of a glyph is dirty");
+    }
+    aui_damage_reset(d);
+    n = aui_damage_compute(d, &cl, W, H, rects, 16);
+    CHECK(n >= 1 && rects[0].w == W, "reset: everything dirty");
+    aui_cmd_free(&cl);
+    aui_damage_destroy(d);
+}
+
+/* ------------------------------------------------------------------ widgets through a context */
+
+static double T;
+static int cell_calls;
+
+static void begin(aui_ctx *ctx) { aui_begin(ctx, 800, 600, 1.0f, T += 0.016); }
+
+static int vt_cell(void *u, int row, int col, char *b, int cap) {
+    (void)u;
+    cell_calls++;
+    snprintf(b, (size_t)cap, "r%d c%d", row, col);
+    return 0;
+}
+
+static void vt_info(void *u, int row, aui_vtable_row *info) {
+    (void)u;
+    info->depth = row % 3;
+    info->has_children = row % 3 != 2;
+    info->expanded = 1;
+}
+
+static void click(aui_ctx *ctx, int button, float x, float y) {
+    aui_in_mouse_move(ctx, x, y);
+    aui_in_mouse_button(ctx, button, 1);
+}
+
+static void test_vtable(aui_ctx *ctx) {
+    static const aui_vtable_col cols[] = {{"name", 200, 60, 0}, {"pid", 100, 40, AUI_TEXT_RIGHT | AUI_TEXT_TNUM}, {"x", 100, 40, 0}};
+    aui_vtable_state st;
+    aui_vtable_desc d;
+    aui_vtable_result res;
+    aui_rect r;
+    int i, ev;
+    r.x = 0;
+    r.y = 0;
+    r.w = 800;
+    r.h = 600;
+    memset(&d, 0, sizeof d);
+    d.rows = 100000;
+    d.ncols = 3;
+    d.cols = cols;
+    d.cell = vt_cell;
+    d.row_info = vt_info;
+    aui_vtable_init(&st);
+#define VT_FRAME() do { begin(ctx); ev = aui_vtable(ctx, r, &st, &d, &res); aui_end(ctx); } while (0)
+    cell_calls = 0;
+    VT_FRAME();
+    CHECK(cell_calls > 0 && cell_calls <= 3 * 22, "100,000 rows: only the visible ones are built (%d cells)", cell_calls);
+    /* wheel */
+    aui_in_mouse_move(ctx, 400, 300);
+    aui_in_wheel(ctx, 0, -2);
+    VT_FRAME();
+    CHECK(st.scroll_target == 2 * 3 * 28.0f, "wheel: two notches, three rows each (%.1f)", (double)st.scroll_target);
+    for (i = 0; i < 60; i++) VT_FRAME();
+    CHECK(st.scroll == st.scroll_target, "smooth scrolling settles");
+    /* click a row: selection, focus */
+    click(ctx, AUI_MOUSE_LEFT, 400, 32 + 28 * 2 + 5);
+    VT_FRAME();
+    CHECK((ev & AUI_VT_SELECT) && st.sel == 6 + 2, "click selects the row under the pointer (%d)", st.sel);
+    aui_in_mouse_button(ctx, AUI_MOUSE_LEFT, 0);
+    VT_FRAME();
+    aui_in_key(ctx, AUI_KEY_END, 1, 0);
+    VT_FRAME();
+    CHECK(st.sel == 99999 && st.scroll_target == 100000 * 28.0f - (600 - 32), "End: last row, scrolled into view");
+    aui_in_key(ctx, AUI_KEY_PAGEUP, 1, 0);
+    VT_FRAME();
+    CHECK(st.sel == 99999 - (int)((600 - 32) / 28), "PageUp moves a page (%d)", st.sel);
+    aui_in_key(ctx, AUI_KEY_HOME, 1, 0);
+    VT_FRAME();
+    aui_in_key(ctx, AUI_KEY_DOWN, 1, 0);
+    VT_FRAME();
+    CHECK(st.sel == 1 && st.scroll_target == 0, "Home, Down");
+    aui_in_key(ctx, AUI_KEY_LEFT, 1, 0); /* row 1 has children and is expanded: collapse */
+    VT_FRAME();
+    CHECK((ev & AUI_VT_TOGGLE) && res.row == 1, "Left collapses a tree row");
+    for (i = 0; i < 60; i++) VT_FRAME();
+    /* header: sort */
+    click(ctx, AUI_MOUSE_LEFT, 250, 16);
+    VT_FRAME();
+    CHECK((ev & AUI_VT_SORT) && st.sort_col == 1 && !st.sort_desc, "header click sorts");
+    aui_in_mouse_button(ctx, AUI_MOUSE_LEFT, 0);
+    VT_FRAME();
+    click(ctx, AUI_MOUSE_LEFT, 250, 16);
+    VT_FRAME();
+    CHECK(st.sort_col == 1 && st.sort_desc, "second click reverses");
+    aui_in_mouse_button(ctx, AUI_MOUSE_LEFT, 0);
+    VT_FRAME();
+    /* column resize by dragging the border */
+    click(ctx, AUI_MOUSE_LEFT, 200, 16);
+    VT_FRAME();
+    aui_in_mouse_move(ctx, 262, 16);
+    VT_FRAME();
+    CHECK(st.col_w[0] == 262 && aui_cursor(ctx) == AUI_CURSOR_HRESIZE, "dragging the border resizes (%.1f)", (double)st.col_w[0]);
+    aui_in_mouse_button(ctx, AUI_MOUSE_LEFT, 0);
+    VT_FRAME();
+    /* tree toggle on the chevron of row 0 (depth 0) */
+    click(ctx, AUI_MOUSE_LEFT, 12, 32 + 14);
+    VT_FRAME();
+    CHECK((ev & AUI_VT_TOGGLE) && res.row == 0, "chevron click toggles");
+    aui_in_mouse_button(ctx, AUI_MOUSE_LEFT, 0);
+    VT_FRAME();
+    /* right click */
+    click(ctx, AUI_MOUSE_RIGHT, 300, 32 + 28 * 3 + 3);
+    VT_FRAME();
+    CHECK((ev & AUI_VT_CONTEXT) && st.sel == 3, "right click selects and asks for a context menu");
+    aui_in_mouse_button(ctx, AUI_MOUSE_RIGHT, 0);
+    VT_FRAME();
+#undef VT_FRAME
+}
+
+static void test_edit(void) {
+    char b[16];
+    aui_input_state st;
+    memset(&st, 0, sizeof st);
+    st.buf = b;
+    st.cap = sizeof b;
+    b[0] = 0;
+    aui_edit_insert(&st, "中文ab", (int)strlen("中文ab"));
+    CHECK(st.len == 8 && st.cursor == 8 && !strcmp(b, "中文ab"), "insert multi-byte text");
+    aui_edit_move(&st, aui_utf8_prev(b, aui_utf8_prev(b, aui_utf8_prev(b, st.cursor))), 0);
+    CHECK(st.cursor == 3, "three steps left land after 中 (%d)", st.cursor);
+    aui_edit_delete(&st, -1);
+    CHECK(!strcmp(b, "文ab") && st.cursor == 0, "backspace removes a whole character");
+    aui_edit_move(&st, 3, 0);
+    aui_edit_move(&st, 5, 1);
+    aui_edit_delete(&st, -1);
+    CHECK(!strcmp(b, "文") && st.len == 3, "selection deleted");
+    aui_edit_insert(&st, "\xE4\xB8\x41\x01\xF0\x9F\x98\x80", 8); /* broken sequence, a control char, an emoji */
+    CHECK(!strcmp(b, "文\xEF\xBF\xBD" "A\xF0\x9F\x98\x80"), "insert sanitizes: U+FFFD, no control, 4-byte kept");
+    aui_edit_move(&st, 0, 0);
+    aui_edit_move(&st, st.len, 1);
+    aui_edit_insert(&st, "一二三四五六", (int)strlen("一二三四五六"));
+    CHECK(st.len == 15 && !strcmp(b, "一二三四五"), "capacity cuts at a character boundary (%d)", st.len);
+}
+
+static void test_input(aui_ctx *ctx) {
+    char b[64];
+    aui_input_state st;
+    aui_rect r;
+    aui_irect caret, caret2;
+    int res;
+    memset(&st, 0, sizeof st);
+    st.buf = b;
+    st.cap = sizeof b;
+    b[0] = 0;
+    r.x = 100;
+    r.y = 100;
+    r.w = 300;
+    r.h = 32;
+#define IN_FRAME() do { begin(ctx); res = aui_input(ctx, r, &st, "search"); aui_end(ctx); } while (0)
+    click(ctx, AUI_MOUSE_LEFT, 150, 110);
+    IN_FRAME();
+    aui_in_mouse_button(ctx, AUI_MOUSE_LEFT, 0);
+    IN_FRAME();
+    aui_in_text(ctx, "中文");
+    aui_in_text(ctx, "ab");
+    IN_FRAME();
+    CHECK((res & AUI_INPUT_CHANGED) && !strcmp(b, "中文ab"), "typing into the focused field");
+    aui_in_key(ctx, AUI_KEY_LEFT, 1, 0);
+    aui_in_key(ctx, AUI_KEY_LEFT, 1, 0);
+    aui_in_key(ctx, AUI_KEY_LEFT, 1, AUI_MOD_SHIFT);
+    IN_FRAME();
+    CHECK(st.cursor == 3 && st.anchor == 6, "arrows by character, Shift selects (%d, %d)", st.cursor, st.anchor);
+    aui_in_key(ctx, AUI_KEY_X, 1, AUI_MOD_CTRL);
+    IN_FRAME();
+    CHECK(!strcmp(b, "中ab"), "Ctrl+X cuts the selected character");
+    aui_in_key(ctx, AUI_KEY_END, 1, 0);
+    aui_in_key(ctx, AUI_KEY_V, 1, AUI_MOD_CTRL);
+    IN_FRAME();
+    CHECK(!strcmp(b, "中ab文"), "Ctrl+V pastes it back");
+    aui_in_key(ctx, AUI_KEY_A, 1, AUI_MOD_CTRL);
+    aui_in_key(ctx, AUI_KEY_C, 1, AUI_MOD_CTRL);
+    aui_in_key(ctx, AUI_KEY_BACKSPACE, 1, 0);
+    IN_FRAME();
+    CHECK(st.len == 0 && ctx->clip_local && !strcmp(ctx->clip_local, "中ab文"), "Ctrl+A, Ctrl+C, Backspace");
+    aui_in_text(ctx, "ab");
+    IN_FRAME();
+    /* IME composition: drawn at the caret, not in the buffer; the caret is reported */
+    CHECK(aui_ime_rect(ctx, &caret), "a focused field asks for the IME");
+    aui_in_ime(ctx, "zhong", 5);
+    IN_FRAME();
+    CHECK(!strcmp(b, "ab"), "composition is not inserted");
+    CHECK(aui_ime_rect(ctx, &caret2) && caret2.x > caret.x && caret2.y == caret.y && caret2.h > 0,
+          "IME caret follows the composition (%d -> %d)", caret.x, caret2.x);
+    aui_in_ime(ctx, "", 0);
+    aui_in_text(ctx, "中");
+    IN_FRAME();
+    CHECK(!strcmp(b, "ab中") && st.cursor == 5, "committed text is inserted");
+    aui_in_key(ctx, AUI_KEY_ENTER, 1, 0);
+    IN_FRAME();
+    CHECK(res & AUI_INPUT_SUBMIT, "Enter submits");
+    /* a click elsewhere takes the focus away */
+    click(ctx, AUI_MOUSE_LEFT, 600, 500);
+    IN_FRAME();
+    aui_in_mouse_button(ctx, AUI_MOUSE_LEFT, 0);
+    IN_FRAME();
+    CHECK(!aui_ime_rect(ctx, NULL), "no IME without a focused field");
+#undef IN_FRAME
+}
+
+static void test_imageview(aui_ctx *ctx) {
+    aui_imageview_state st;
+    aui_image img;
+    aui_rect r;
+    float ix, iy, ax = 120, ay = -40;
+    static uint8_t px[64 * 32 * 4];
+    img.pixels = px;
+    img.w = 64;
+    img.h = 32;
+    img.stride = 256;
+    img.gen = 1;
+    r.x = 0;
+    r.y = 0;
+    r.w = 800;
+    r.h = 600;
+    aui_imageview_init(&st);
+    begin(ctx);
+    aui_imageview(ctx, r, &st, &img, 1);
+    aui_end(ctx);
+    CHECK(st.fit && aui_absf(st.zoom - (768.0f / 64.0f)) < 0.01f, "fit (%.3f)", (double)st.zoom);
+    ix = st.pan_x + ax / st.zoom;
+    iy = st.pan_y + ay / st.zoom;
+    aui_imageview_zoom(&st, r, &img, st.zoom * 1.7f, ax, ay);
+    CHECK(aui_absf(st.pan_x + ax / st.zoom - ix) < 1e-3f && aui_absf(st.pan_y + ay / st.zoom - iy) < 1e-3f,
+          "zoom keeps the image point under the pointer");
+    aui_imageview_zoom(&st, r, &img, 1000, 0, 0);
+    CHECK(st.zoom == 16.0f, "zoom capped at 1600 %%");
+    aui_imageview_zoom(&st, r, &img, 0.001f, 0, 0);
+    CHECK(st.zoom == 0.1f, "zoom floored at 10 %%");
+    /* drag pans by the pointer's travel in image pixels */
+    st.zoom = 2;
+    st.pan_x = st.pan_y = 10;
+    click(ctx, AUI_MOUSE_LEFT, 400, 300);
+    begin(ctx);
+    aui_imageview(ctx, r, &st, &img, 1);
+    aui_end(ctx);
+    aui_in_mouse_move(ctx, 380, 290);
+    begin(ctx);
+    aui_imageview(ctx, r, &st, &img, 1);
+    aui_end(ctx);
+    CHECK(st.pan_x == 20 && st.pan_y == 15 && !st.fit, "drag pans (%.1f, %.1f)", (double)st.pan_x, (double)st.pan_y);
+    aui_in_mouse_button(ctx, AUI_MOUSE_LEFT, 0);
+    begin(ctx);
+    aui_imageview(ctx, r, &st, &img, 1);
+    aui_end(ctx);
+    /* mip levels */
+    {
+        aui_image lv[8];
+        int n = aui_image_mips(&img, lv, 8);
+        CHECK(n == 7 && lv[1].w == 32 && lv[1].h == 16 && lv[6].w == 1 && lv[6].h == 1, "mip chain (%d levels)", n);
+        aui_image_mips_free(lv, n);
+    }
+}
+
+static void test_menu_focus(aui_ctx *ctx) {
+    static const aui_menu_item items[] = {{7, "seven", 0}, {0, NULL, AUI_MENU_SEPARATOR}, {9, "nine", 0}};
+    aui_rect a, b;
+    int i, got = -1;
+    a.x = 10; a.y = 10; a.w = 100; a.h = 30;
+    b.x = 10; b.y = 50; b.w = 100; b.h = 30;
+    aui_in_mouse_move(ctx, 200, 200);
+    begin(ctx);
+    aui_popup_menu(ctx, items, 3);
+    aui_end(ctx);
+    CHECK(ctx->menu_open, "without a native menu, the UI draws its own");
+    aui_in_mouse_move(ctx, 210, 200 + 4 + 15);
+    aui_in_mouse_button(ctx, AUI_MOUSE_LEFT, 1);
+    begin(ctx);
+    aui_end(ctx);
+    aui_in_mouse_button(ctx, AUI_MOUSE_LEFT, 0);
+    begin(ctx);
+    aui_end(ctx);
+    begin(ctx);
+    got = aui_menu_result(ctx);
+    aui_end(ctx);
+    CHECK(got == 7 && !ctx->menu_open, "choosing an item returns its id (%d)", got);
+    /* Tab moves focus through the focusable widgets in order */
+    for (i = 0; i < 3; i++) {
+        if (i) aui_in_key(ctx, AUI_KEY_TAB, 1, 0);
+        begin(ctx);
+        aui_button(ctx, a, "first", AUI_BTN_PRIMARY, 0);
+        aui_button(ctx, b, "second", AUI_BTN_SECONDARY, 0);
+        aui_end(ctx);
+    }
+    CHECK(ctx->focus == aui_id_of(ctx, "second") && ctx->focus_visible, "Tab, Tab: the second button");
+    aui_in_key(ctx, AUI_KEY_ENTER, 1, 0);
+    begin(ctx);
+    i = aui_button(ctx, a, "first", AUI_BTN_PRIMARY, 0);
+    i = i * 2 + aui_button(ctx, b, "second", AUI_BTN_SECONDARY, 0);
+    aui_end(ctx);
+    CHECK(i == 1, "Enter activates the focused button");
+}
+
+static void test_atlas(void) {
+    buf f = make_ttf(1);
+    aui_font font;
+    aui_atlas_t a;
+    aui_scratch s;
+    const aui_glyph_entry *e, *first;
+    uint8_t keep[128 * 128];
+    int i, px, ok = 1;
+    uint16_t fu, fv, fw, fh;
+    memset(&s, 0, sizeof s);
+    aui_ttf_open(&font, f.p, f.n, 0, NULL);
+    aui_atlas_init(&a);
+    /* thousands of distinct sizes over many frames: the atlas grows to 2048 and then evicts */
+    for (i = 0; i < 2400; i++) {
+        a.frame++;
+        e = aui_atlas_get(&a, &font, 0, (uint32_t)(1 + (i & 1)), 20.0f + (float)(i % 400) * 0.25f, (i / 400) & 3, &s);
+        if (!e) ok = 0;
+    }
+    CHECK(ok, "every glyph placed while older bands can be evicted");
+    CHECK(a.size == AUI_ATLAS_MAX && a.evictions > 0, "grown to %d x %d, %u evictions", a.size, a.size, a.evictions);
+    CHECK((size_t)a.size * (size_t)a.size <= 4u * 1024 * 1024, "atlas pixels bounded by 4 MiB");
+    CHECK(a.nslots_used <= AUI_GLYPH_SLOTS, "glyph table bounded");
+    /* within one frame nothing in use is evicted: the first glyph keeps its pixels */
+    a.frame++;
+    first = aui_atlas_get(&a, &font, 0, 1, 90, 1, &s);
+    CHECK(first && first->w > 0, "a glyph for the frame");
+    if (!first) return;
+    fu = first->u;
+    fv = first->v;
+    fw = first->w;
+    fh = first->h;
+    for (i = 0; i < fh; i++) memcpy(keep + i * 128, a.px + (size_t)(fv + i) * (size_t)a.size + fu, fw);
+    for (px = 0, i = 0; i < 6000; i++)
+        if (!aui_atlas_get(&a, &font, 1 + (i % 7), (uint32_t)(1 + (i & 1)), 30.0f + (float)(i % 300) * 0.25f, i & 3, &s)) px++;
+    for (i = 0, ok = 1; i < fh; i++) ok &= !memcmp(keep + i * 128, a.px + (size_t)(fv + i) * (size_t)a.size + fu, fw);
+    CHECK(ok, "glyphs drawn earlier in the frame are never overwritten (%d refused for the frame)", px);
+    aui_atlas_free(&a);
+    aui_scratch_free(&s);
+    free(f.p);
+}
+
+static void test_system_fonts(void) {
+    aui_ctx *ctx = aui_create();
+    int n = aui_font_autodetect(ctx), i;
+    const aui_font_info *fi;
+    if (!n) {
+        printf("system fonts: none found, skipped\n");
+        aui_destroy(ctx);
+        return;
+    }
+    for (i = 0; i < aui_font_count(ctx, AUI_FONT_UI); i++) {
+        const char *base, *c;
+        fi = aui_font_get(ctx, AUI_FONT_UI, i);
+        for (base = c = fi->path; *c; c++) /* the file name only: logs carry no home directory */
+            if (*c == '/' || *c == '\\') base = c + 1;
+        printf("system font: %s (%s, %d glyphs)\n", fi->family, base, fi->glyphs);
+    }
+    {
+        aui_scratch s;
+        aui_glyph_bitmap bm;
+        int font;
+        uint32_t gid;
+        memset(&s, 0, sizeof s);
+        aui_fonts_lookup(&ctx->fonts, AUI_FONT_UI, 'g', &font, &gid);
+        CHECK(font >= 0 && gid > 0, "a Latin glyph in the system fonts");
+        if (font >= 0 && !aui_ttf_raster(&ctx->fonts.font[font / 4][font % 4], gid, 40, 0, &bm, &s)) {
+            CHECK(bm.w > 5 && bm.h > 10 && coverage_sum(&bm) > 40, "g rasterized: %dx%d", bm.w, bm.h);
+            free(bm.a8);
+        }
+        aui_fonts_lookup(&ctx->fonts, AUI_FONT_UI, 0xE9, &font, &gid); /* usually a compound glyph */
+        if (font >= 0 && gid) CHECK(aui_ttf_outline(&ctx->fonts.font[font / 4][font % 4], gid, 0.05f, 0, &s.segs, &s.seg_cap) > 4, "é outline");
+        aui_fonts_lookup(&ctx->fonts, AUI_FONT_UI, 0x6C38, &font, &gid);
+        if (font >= 0 && gid && !aui_ttf_raster(&ctx->fonts.font[font / 4][font % 4], gid, 40, 0, &bm, &s)) {
+            CHECK(bm.w > 20 && coverage_sum(&bm) > 150, "永 rasterized: %dx%d", bm.w, bm.h);
+            printf("system fonts: 永 at 40 px is %d x %d, coverage %.0f px\n", bm.w, bm.h, (double)coverage_sum(&bm));
+            free(bm.a8);
+        } else {
+            printf("system fonts: no CJK glyph for 永 (no CJK font installed)\n");
+        }
+        aui_scratch_free(&s);
+    }
+    aui_destroy(ctx);
+}
+
+#if defined(__linux__)
+static void test_x11(void);
+#endif
+
+int main(int argc, char **argv) {
+    aui_ctx *ctx;
+    buf f = make_ttf(1);
+    int fuzz = 400, i;
+    for (i = 1; i < argc; i++)
+        if (!strcmp(argv[i], "--fuzz") && i + 1 < argc) fuzz = atoi(argv[++i]);
+    printf("test_core: Acuens UI %s, SIMD %s (best %s)\n", AUI_VERSION, aui_simd_name(aui_simd_level()), aui_simd_name(aui_simd_best()));
+    test_utf8();
+    test_font();
+    test_coverage();
+    test_kernels();
+    test_raster();
+    test_damage();
+    test_edit();
+    test_atlas();
+    ctx = aui_create();
+    aui_font_add_memory(ctx, AUI_FONT_UI, f.p, f.n, 0, "synthetic");
+    test_vtable(ctx);
+    test_input(ctx);
+    test_imageview(ctx);
+    test_menu_focus(ctx);
+    aui_destroy(ctx);
+    free(f.p);
+    test_system_fonts();
+#if defined(__linux__)
+    test_x11();
+#endif
+    test_fuzz(fuzz);
+    printf("test_core: %d checks, %d failures: %s\n", checks, failures, failures ? "FAIL" : "PASS");
+    return failures ? 1 : 0;
+}
+
+#if defined(__linux__)
+/* ------------------------------------------------------------------ X11 wire encoding */
+
+static size_t xauth_entry(uint8_t *p, unsigned family, const char *addr, const char *num, const uint8_t *cookie, size_t clen) {
+    const char *name = "MIT-MAGIC-COOKIE-1";
+    const uint8_t *s[4];
+    size_t len[4], k, o = 0;
+    s[0] = (const uint8_t *)addr;
+    s[1] = (const uint8_t *)num;
+    s[2] = (const uint8_t *)name;
+    s[3] = cookie;
+    len[0] = strlen(addr);
+    len[1] = strlen(num);
+    len[2] = strlen(name);
+    len[3] = clen;
+    p[o++] = (uint8_t)(family >> 8);
+    p[o++] = (uint8_t)family;
+    for (k = 0; k < 4; k++) {
+        p[o++] = (uint8_t)(len[k] >> 8);
+        p[o++] = (uint8_t)len[k];
+        memcpy(p + o, s[k], len[k]);
+        o += len[k];
+    }
+    return o;
+}
+
+static void test_x11(void) {
+    uint8_t req[64], auth[256];
+    char host[64];
+    int n, disp = -1, screen = -1;
+    char path[256];
+    aui_x11_cookie ck;
+    CHECK(aui_x11_parse_display(":0", path, sizeof path, &disp, &screen) == 0 && disp == 0 && screen == 0 &&
+              !strcmp(path, "/tmp/.X11-unix/X0"), "DISPLAY :0");
+    CHECK(aui_x11_parse_display("unix:12.1", path, sizeof path, &disp, &screen) == 0 && disp == 12 && screen == 1, "DISPLAY unix:12.1");
+    CHECK(aui_x11_parse_display("/tmp/x/sock:3", path, sizeof path, &disp, &screen) == 0 && disp == 3 && !strcmp(path, "/tmp/x/sock"),
+          "DISPLAY as a socket path");
+    CHECK(aui_x11_parse_display("example.org:0", path, sizeof path, &disp, &screen) < 0, "TCP displays refused");
+    /* an Xauthority file: another host's entry, a wildcard for display 5, ours for display 7 */
+    {
+        static const uint8_t cookie[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+        size_t len = 0;
+        strcpy(host, "testhost");
+        len += xauth_entry(auth + len, 256, "otherhost", "7", cookie, 16);
+        len += xauth_entry(auth + len, 0xFFFF, "", "5", cookie, 16);
+        len += xauth_entry(auth + len, 256, host, "7", cookie + 1, 15);
+        CHECK(aui_x11_find_cookie(auth, len, host, 7, &ck) == 0 && ck.len == 15 && ck.data[0] == 2, "Xauthority: our host's entry for display 7");
+        CHECK(aui_x11_find_cookie(auth, len, host, 5, &ck) == 0 && ck.len == 16, "Xauthority: wildcard entry");
+        CHECK(aui_x11_find_cookie(auth, len, host, 9, &ck) < 0, "Xauthority: no entry for display 9");
+        CHECK(aui_x11_find_cookie(auth, len - 3, host, 7, &ck) < 0, "Xauthority: truncated file refused");
+        aui_x11_find_cookie(auth, len, host, 5, &ck);
+    }
+    n = aui_x11_encode_setup(req, sizeof req, &ck);
+    CHECK(n == 12 + 20 + 16 && req[0] == 'l' && req[2] == 11 && req[6] == 18 && !memcmp(req + 12, "MIT-MAGIC-COOKIE-1", 18),
+          "connection setup with the cookie, padded");
+    n = aui_x11_encode_put_image(req, sizeof req, 0x200001, 0x200002, 640, 3, 10, 20, 24);
+    CHECK(n == 24 && req[0] == 72 && req[1] == 2 && (req[2] | req[3] << 8) == (24 + 640 * 3 * 4) / 4, "PutImage header");
+    CHECK(aui_x11_rows_per_request(65535, 3840) == (65535 * 4 - 24) / (3840 * 4) && aui_x11_rows_per_request(4096, 3840) == 1,
+          "PutImage slices follow maximum_request_length");
+    {
+        uint8_t ev[32];
+        aui_x11_event e;
+        memset(ev, 0, sizeof ev);
+        ev[0] = 4; /* ButtonPress */
+        ev[1] = 5; /* wheel down */
+        ev[24] = 100; ev[25] = 0; ev[26] = 50; ev[27] = 0;
+        ev[28] = 1; /* Shift */
+        CHECK(aui_x11_decode_event(ev, &e) == 4 && e.detail == 5 && e.x == 100 && e.y == 50 && (e.state & 1), "ButtonPress decoded");
+        ev[0] = 22; /* ConfigureNotify */
+        ev[20] = 0x80; ev[21] = 0x07; ev[22] = 0x38; ev[23] = 0x04;
+        CHECK(aui_x11_decode_event(ev, &e) == 22 && e.width == 1920 && e.height == 1080, "ConfigureNotify decoded");
+    }
+    CHECK(aui_x11_keysym_text(0x61, 0) == 'a' && aui_x11_keysym_text(0x41, 0) == 'A' && aui_x11_keysym_text(0x01004E2D, 0) == 0x4E2D &&
+              aui_x11_keysym_text(0xFF0D, 0) == 0, "keysyms to text");
+    CHECK(aui_x11_keysym_key(0xFF51) == AUI_KEY_LEFT && aui_x11_keysym_key(0x76) == AUI_KEY_V && aui_x11_keysym_key(0xFF55) == AUI_KEY_PAGEUP,
+          "keysyms to keys");
+}
+#endif

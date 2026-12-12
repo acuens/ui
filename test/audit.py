@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+"""Static audit gates of acuens/ui (./build.sh audit). Standard library only.
+
+    audit.py --source .                   pure C99 core: public header, the five primitives, no
+                                          third-party or platform libraries, no _GNU_SOURCE, no
+                                          libm, no global -mavx2, compiler flags, Bash 3.2 rules,
+                                          LF line endings
+    audit.py --workflows .github/workflows   started only by hand, pinned actions, runners,
+                                          artifacts kept one day, release with a separate publish job
+    audit.py --privacy .                  personal paths, tokens, keys and e-mail addresses in files,
+                                          git objects and commits; commit identity; file modes
+    audit.py --png DIR                    the four snapshots: valid PNG (CRC, zlib, filters decoded
+                                          here), size, theme colours at known pixels
+"""
+import argparse
+import os
+import re
+import struct
+import subprocess
+import sys
+import zlib
+
+checks = 0
+
+
+def check(cond, msg):
+    global checks
+    checks += 1
+    if not cond:
+        print(f"audit: FAIL: {msg}", file=sys.stderr)
+        sys.exit(1)
+
+
+def read(root, path):
+    with open(os.path.join(root, path), encoding="utf-8") as f:
+        return f.read()
+
+
+# ---------------------------------------------------------------- source
+
+LAYOUT = ["include/acuens_ui.h", "src/aui_internal.h", "src/aui_ttf.c", "src/aui_cmd.c", "src/aui_rast.c", "src/aui_ui.c",
+          "src/aui_plat_win.c", "src/aui_plat_x11.c", "src/aui_plat_mac.m", "examples/aui_demo.c", "test/test_core.c",
+          "test/x11_mock_test.py", "test/audit.py", ".github/workflows/ci.yml", ".github/workflows/release.yml", "build.sh",
+          "docs/ARCHITECTURE.md", "LICENSE", "README.md", "README_CN.md"]
+# headers of libraries this project must not use (UI, graphics, fonts, images, windowing)
+FOREIGN = re.compile(r"#\s*(?:include|import)\s*[<\"](?:ft2build|freetype/|hb\.h|hb-|harfbuzz|stb_truetype|stb_image|skia|"
+                     r"cairo|X11/|xcb/|SDL|GLFW|gtk/|Qt|png\.h|zlib\.h|d2d1|dwrite|d3d|GL/|OpenGL/|CoreText/|wincodec|"
+                     r"gdiplus|fontconfig|pango)", re.I)
+GNU = re.compile(r"#\s*define\s+_GNU_SOURCE|-D\s*_GNU_SOURCE")
+ALLOWED_PLATFORM = {
+    "src/aui_plat_win.c": {"windows.h", "dwmapi.h", "imm.h", "psapi.h", "shellapi.h"},
+    "src/aui_plat_mac.m": {"Cocoa/Cocoa.h", "mach/mach.h"},
+}
+STD = {"stddef.h", "stdint.h", "stdlib.h", "string.h", "stdio.h", "emmintrin.h", "immintrin.h", "cpuid.h", "arm_neon.h",
+       "malloc.h", "dirent.h", "errno.h", "fcntl.h", "poll.h", "sys/mman.h", "sys/socket.h", "sys/stat.h", "sys/un.h",
+       "sys/utsname.h", "time.h", "unistd.h"}
+
+
+def audit_source(root):
+    for p in LAYOUT:
+        check(os.path.isfile(os.path.join(root, p)), f"layout: {p}")
+    hdr = read(root, "include/acuens_ui.h")
+    incs = re.findall(r"#\s*include\s*[<\"]([^>\"]+)[>\"]", hdr)
+    check(incs == ["stddef.h", "stdint.h"], f"acuens_ui.h includes only stddef.h and stdint.h: {incs}")
+    m = re.search(r"typedef enum aui_cmd_type \{(.*?)\} aui_cmd_type;", hdr, re.S)
+    check(m is not None, "aui_cmd_type in the public header")
+    prims = re.findall(r"(AUI_CMD_\w+)\s*=", m.group(1))
+    check(prims == ["AUI_CMD_CLIP", "AUI_CMD_RECT", "AUI_CMD_PATH", "AUI_CMD_GLYPH", "AUI_CMD_IMAGE"], f"the five primitives: {prims}")
+    check(re.search(r"\bwindows\.h|\bX11\b|Cocoa|HWND|Display\s*\*", hdr) is None, "no platform type in the public header")
+    sources = []
+    for d in ("src", "examples", "test", "include"):
+        for f in sorted(os.listdir(os.path.join(root, d))):
+            if f.endswith((".c", ".h", ".m")):
+                sources.append(f"{d}/{f}")
+    for p in sources:
+        t = read(root, p)
+        check(FOREIGN.search(t) is None, f"{p}: includes a third-party or forbidden library header")
+        check(GNU.search(t) is None, f"{p}: defines _GNU_SOURCE (glibc symbol versions)")
+        if not p.startswith("test/"):
+            check(re.search(r"#\s*include\s*<math\.h>", t) is None, f"{p}: math.h (the Linux program must not need libm)")
+        for inc in re.findall(r"#\s*(?:include|import)\s*<([^>]+)>", t):
+            ok = inc in STD or inc in ALLOWED_PLATFORM.get(p, set())
+            check(ok, f"{p}: <{inc}> is not on the allow-list")
+    rast = read(root, "src/aui_rast.c")
+    check('__attribute__((target("avx2")))' in rast, "AVX2 code compiled per function (target attribute)")
+    check("cpu_has_avx2" in rast and "xgetbv" in rast, "AVX2 chosen at run time (CPUID and XGETBV)")
+    build = read(root, "build.sh")
+    for name in ("build.sh", ".github/workflows/ci.yml", ".github/workflows/release.yml"):
+        t = read(root, name)
+        check(re.search(r"-mavx2|-march=|-mavx\b|-mfma", t) is None, f"{name}: no global AVX/-march flags")
+        check(GNU.search(t) is None, f"{name}: defines _GNU_SOURCE")
+    check("WARN=(-std=c99 -O2 -Wall -Wextra -Werror" in build, "build.sh: -std=c99 -O2 -Wall -Wextra -Werror")
+    check("DEMO_MAX=262144" in build and "GLIBC_MAX=2.34" in build and "MACOS_MIN=12.0" in build, "build.sh: size, glibc and macOS gates")
+    check(build.startswith("#!/usr/bin/env bash\n"), "build.sh: bash shebang")
+    # Bash 3.2: no Bash 4 features; arrays that can be empty only expanded as ${a[@]+"${a[@]}"}
+    for pat, what in ((r"declare\s+-A|local\s+-A", "associative arrays"), (r"\bmapfile\b|\breadarray\b", "mapfile"),
+                      (r"\$\{\w+(,,|\^\^)", "case conversion"), (r"\|&", "|&"), (r"&>>", "&>>"), (r"\bcoproc\b", "coproc"),
+                      (r"\$\{\w+\[-\d+\]\}", "negative array index")):
+        check(re.search(pat, build) is None, f"build.sh: {what} (Bash 4+)")
+    empty = set(re.findall(r"\b(\w+)=\(\)", build))
+    for name in sorted(empty):
+        for m in re.finditer(r'"\$\{' + name + r'\[@\]\}"', build):
+            before = build[max(0, m.start() - len(name) - 8):m.start()]
+            check(before.endswith("${" + name + "[@]+"), f"build.sh: {name} can be empty: expand as ${{{name}[@]+\"${{{name}[@]}}\"}}")
+    # LF only
+    files = subprocess.run(["git", "-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                           capture_output=True).stdout.decode().split("\0")
+    for f in filter(None, files):
+        if f.endswith((".png", ".bin")) or not os.path.isfile(os.path.join(root, f)):
+            continue
+        with open(os.path.join(root, f), "rb") as fh:
+            check(b"\r" not in fh.read(), f"{f}: LF line endings")
+    print(f"audit source: layout, public header (stddef.h, stdint.h), the five primitives, {len(sources)} C sources "
+          f"without third-party headers, _GNU_SOURCE or libm, AVX2 per function with run-time dispatch, "
+          f"C99 -Wall -Wextra -Werror, Bash 3.2-safe build.sh, LF ({checks} checks)")
+
+
+# ---------------------------------------------------------------- workflows
+
+PINS = {
+    "actions/checkout": "3d3c42e5aac5ba805825da76410c181273ba90b1",
+    "actions/upload-artifact": "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+    "actions/download-artifact": "9000827ccba6bdab643e8b6fd33ac0654aef8333",
+    "actions/attest-build-provenance": "4d101475d8b20a2381f78447822ac1eab6504dd8",
+}
+
+
+def audit_workflows(d):
+    ci = open(os.path.join(d, "ci.yml"), encoding="utf-8").read()
+    rel = open(os.path.join(d, "release.yml"), encoding="utf-8").read()
+    for name, y in (("ci.yml", ci), ("release.yml", rel)):
+        on = re.search(r"^on:\n((?:[ \t].*\n|\n)*?)^\S", y, re.M)
+        check(on is not None, f"{name}: an on: block")
+        triggers = re.findall(r"^  (\w[\w-]*):", on.group(1), re.M)
+        check(triggers == ["workflow_dispatch"], f"{name}: started only by hand, triggers {triggers}")
+        for bad in ("push:", "pull_request", "pull_request_target", "schedule:", "workflow_run", "release:"):
+            check(re.search(r"^\s*" + re.escape(bad), y, re.M) is None, f"{name}: {bad}")
+        uses = re.findall(r"uses:\s*(\S+)", y)
+        check(uses, f"{name}: uses actions")
+        for u in uses:
+            m = re.fullmatch(r"([\w.-]+/[\w.-]+)@([0-9a-f]{40})", u)
+            check(m is not None, f"{name}: {u} not pinned to a commit")
+            check(PINS.get(m.group(1)) == m.group(2), f"{name}: {u} is not the agreed commit")
+        for m in re.finditer(r"retention-days:\s*(\d+)", y):
+            check(m.group(1) == "1", f"{name}: retention-days {m.group(1)}")
+        check("persist-credentials: false" in y, f"{name}: checkout without persisted credentials")
+        for os_ in ("ubuntu-24.04", "macos-26", "windows-latest"):
+            check(os_ in y, f"{name}: runner {os_}")
+        check(re.search(r"-mavx2", y) is None, f"{name}: no -mavx2")
+    check(re.search(r"^permissions:\n  contents: read", ci, re.M) is not None, "ci.yml: contents: read")
+    check(re.search(r"all_platforms:\n(?:.*\n)*?\s+default: false", ci) is not None, "ci.yml: all_platforms defaults to false")
+    check("./build.sh test" in ci and "./build.sh audit" in ci, "ci.yml: tests and audit")
+    check(re.search(r"^permissions: \{\}", rel, re.M) is not None, "release.yml: no default permissions")
+    check(re.search(r"dry_run:\n(?:.*\n)*?\s+default: true", rel) is not None, "release.yml: dry_run defaults to true")
+    check(re.search(r"tag:\n(?:.*\n)*?\s+required: true", rel) is not None, "release.yml: tag required")
+    check(r"^v[0-9]+\.[0-9]+\.[0-9]+$" in rel, "release.yml: the tag is checked")
+    check("publish:" in rel and "contents: write" in rel.split("publish:")[1], "a separate publish job")
+    check(rel.count("contents: write") == 1, "only publish may write")
+    check(f"actions/attest-build-provenance@{PINS['actions/attest-build-provenance']} # v4.2.2" in rel, "SLSA attestation v4.2.2")
+    for f in ("aui-demo-$TAG-linux-x86_64", "aui-demo-$TAG-macos-arm64", "aui-demo-$TAG-windows-x86_64.exe", "SHA256SUMS.txt",
+              "acuens-release.json"):
+        check(f in rel, f"release asset {f}")
+    for k in ('"name"', '"version"', '"tag"', '"commit"', '"license"', '"homepage"', '"repository"', '"artifacts"'):
+        check(k in rel, f"acuens-release.json field {k}")
+    print("audit workflows: ci.yml and release.yml start only by hand (workflow_dispatch), actions pinned to the agreed "
+          "commits, ubuntu-24.04 / macos-26 / windows-latest, artifacts kept 1 day, dry-run release with a separate "
+          "publish job, SLSA attestation v4.2.2 and acuens-release.json")
+
+
+# ---------------------------------------------------------------- privacy
+
+# Generic leak patterns only. No person, account, repository or machine is named in this
+# repository, in any form; lists of such names belong to the auditor, outside it. Each
+# pattern is written so that its own source text does not match it.
+LEAKS = [
+    ("a Windows or MSYS user directory", re.compile(rb"\b[a-z]:[/\\]+(?:users|home)[/\\]", re.I)),
+    ("an MSYS drive path to a user directory", re.compile(rb"/[a-z]/(?:users|home)/", re.I)),
+    ("a Unix home directory", re.compile(rb"/(?:home|users)/[a-z0-9._-]+/", re.I)),
+    ("a GitHub token", re.compile(rb"github_pat_[A-Za-z0-9_]{20,}|\bgh[pousr]_[A-Za-z0-9]{30,}")),
+    ("a private key", re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+]
+EMAIL = re.compile(rb"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+EMAIL_OK = re.compile(rb"[0-9]+\+[a-z0-9-]+@users\.noreply\.github\.com|noreply@github\.com")
+EXECUTABLE = {"build.sh", "test/audit.py", "test/x11_mock_test.py"}
+
+
+def leaks(data):
+    found = [what for what, rx in LEAKS if rx.search(data)]
+    for m in EMAIL.finditer(data):
+        if not EMAIL_OK.fullmatch(m.group(0)):
+            found.append("an e-mail address other than a GitHub noreply address")
+            break
+    return found
+
+
+def audit_privacy(root, identity_required=True):
+    identity = "Acuens <367625276+acuens@users.noreply.github.com>"
+    web_flow = "GitHub <noreply@github.com>"
+    out = subprocess.run(["git", "-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                         capture_output=True, check=True).stdout
+    files = sorted(set(p for p in out.decode().split("\0") if p and os.path.isfile(os.path.join(root, p))))
+    check(files, "git lists the files")
+    for f in files:
+        found = leaks(open(os.path.join(root, f), "rb").read()) + leaks(f.encode())
+        check(not found, f"{f} contains {', '.join(found)}")
+    # every object in the repository (all commits, trees and blobs ever stored), not only the current tree
+    raw = subprocess.run(["git", "-C", root, "cat-file", "--batch-all-objects", "--batch"], capture_output=True).stdout
+    nobj, p = 0, 0
+    while p < len(raw):
+        nl = raw.index(b"\n", p)
+        sha, kind, size = raw[p:nl].split()
+        body = raw[nl + 1:nl + 1 + int(size)]
+        p = nl + 1 + int(size) + 1
+        nobj += 1
+        found = leaks(body)
+        check(not found, f"git object {sha[:12].decode()} ({kind.decode()}) contains {', '.join(found)}")
+    commits = 0
+    log = subprocess.run(["git", "-C", root, "log", "--all", "--format=%an <%ae>%x00%cn <%ce>%x00%B%x01"],
+                         capture_output=True, text=True, encoding="utf-8")
+    if log.returncode == 0:
+        for entry in filter(None, (e.strip() for e in log.stdout.split("\x01"))):
+            author, committer, body = entry.split("\x00", 2)
+            commits += 1
+            if identity_required:
+                check(author == identity and committer in (identity, web_flow), f"commit identity {author} / {committer}")
+            found = leaks(body.encode())
+            check(not found, f"a commit message contains {', '.join(found)}")
+    modes = subprocess.run(["git", "-C", root, "ls-files", "-s"], capture_output=True, text=True).stdout
+    for line in modes.splitlines():
+        mode, _, _, path = line.split(None, 3)
+        if path in EXECUTABLE:
+            check(mode == "100755", f"{path} is executable in git (mode {mode})")
+        else:
+            check(mode == "100644", f"{path} is not executable in git (mode {mode})")
+    print(f"audit privacy: {len(files)} files, {nobj} git objects and {commits} commits: 0 personal directory paths, "
+          f"tokens, private keys or non-noreply e-mail addresses" +
+          (f"; every commit by {identity}" if commits and identity_required else "") + "; file modes")
+
+
+# ---------------------------------------------------------------- snapshots
+
+def png_decode(path):
+    """RGB(A) 8-bit PNG to (w, h, channels, rows of bytes); every chunk CRC checked"""
+    b = open(path, "rb").read()
+    check(b[:8] == b"\x89PNG\r\n\x1a\n", f"{path}: PNG signature")
+    p, idat, ihdr, end = 8, b"", None, False
+    while p < len(b):
+        n, kind = struct.unpack(">I4s", b[p:p + 8])
+        data = b[p + 8:p + 8 + n]
+        crc = struct.unpack(">I", b[p + 8 + n:p + 12 + n])[0]
+        check(zlib.crc32(kind + data) & 0xFFFFFFFF == crc, f"{path}: CRC of {kind}")
+        if kind == b"IHDR":
+            ihdr = struct.unpack(">IIBBBBB", data)
+        elif kind == b"IDAT":
+            idat += data
+        elif kind == b"IEND":
+            end = True
+        p += 12 + n
+    check(ihdr is not None and end, f"{path}: IHDR and IEND")
+    w, h, depth, ctype, comp, filt, inter = ihdr
+    check(depth == 8 and ctype in (2, 6) and comp == 0 and filt == 0 and inter == 0, f"{path}: 8-bit RGB(A), not interlaced")
+    ch = 3 if ctype == 2 else 4
+    raw = zlib.decompress(idat)
+    stride = w * ch
+    check(len(raw) == h * (stride + 1), f"{path}: image data size")
+    # None, Sub and Up as whole-row big-integer arithmetic: bytewise addition without carries
+    # (SWAR), Sub as a prefix sum in log2(width) steps; Average and Paeth byte by byte
+    m7 = int.from_bytes(b"\x7f" * stride, "big")
+    m8 = int.from_bytes(b"\x80" * stride, "big")
+
+    def add(a, b):
+        return ((a & m7) + (b & m7)) ^ ((a ^ b) & m8)
+
+    rows, prev = [], bytes(stride)
+    for y in range(h):
+        f = raw[y * (stride + 1)]
+        line = raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)]
+        check(f <= 4, f"{path}: filter type {f}")
+        if f == 1:
+            s, k = int.from_bytes(line, "big"), 1
+            while k * ch < stride:
+                s = add(s, s >> (8 * ch * k))
+                k *= 2
+            line = s.to_bytes(stride, "big")
+        elif f == 2:
+            line = add(int.from_bytes(line, "big"), int.from_bytes(prev, "big")).to_bytes(stride, "big")
+        elif f in (3, 4):
+            out = bytearray(line)
+            for i in range(stride):
+                a = out[i - ch] if i >= ch else 0
+                up = prev[i]
+                c = prev[i - ch] if i >= ch else 0
+                if f == 3:
+                    out[i] = (out[i] + ((a + up) >> 1)) & 0xFF
+                else:
+                    pa, pb, pc = abs(up - c), abs(a - c), abs(a + up - 2 * c)
+                    out[i] = (out[i] + (a if pa <= pb and pa <= pc else up if pb <= pc else c)) & 0xFF
+            line = bytes(out)
+        rows.append(line)
+        prev = line
+    return w, h, ch, rows
+
+
+def audit_png(d):
+    expect = {"demo-light.png": (0xF1, 0xED, 0xE5), "demo-dark.png": (0x0B, 0x0D, 0x0E),
+              "demo-type.png": (0xF1, 0xED, 0xE5), "demo-image.png": (0x0B, 0x0D, 0x0E)}
+    canvas = {"demo-light.png": (0xFA, 0xF8, 0xF4), "demo-dark.png": (0x11, 0x13, 0x15)}
+    sizes, summary = set(), []
+    for name, page in expect.items():
+        w, h, ch, rows = png_decode(os.path.join(d, name))
+        sizes.add((w, h))
+        s = w / 1280.0  # logical 1280 x 800
+        check(w >= 1280 and abs(h / s - 800) < 1, f"{name}: {w} x {h} is 1280 x 800 at a scale")
+
+        def px(x, y):
+            o = int(x * s) * ch
+            return tuple(rows[int(y * s)][o:o + 3])
+        check(px(5, 60) == page, f"{name}: page colour at (5, 60) is {px(5, 60)}, want {page}")
+        if name in canvas:
+            check(px(24, 74) == canvas[name], f"{name}: card colour at (24, 74) is {px(24, 74)}, want {canvas[name]}")
+        colours = set()
+        for y in range(0, h, 3):
+            r = rows[y]
+            for x in range(0, w * ch, ch * 3):
+                colours.add(r[x:x + 3])
+        check(len(colours) > 300, f"{name}: {len(colours)} distinct colours: anti-aliased content")
+        if name == "demo-image.png":
+            vivid = 0
+            for y in range(0, h, 4):
+                r = rows[y]
+                for x in range(0, w * ch, ch * 4):
+                    c = r[x:x + 3]
+                    vivid += max(c) - min(c) > 150
+            check(vivid > 5000, f"{name}: the test image's saturated colours ({vivid} samples)")
+        summary.append(f"{name} {w}x{h} {len(colours)} colours")
+    check(len(sizes) == 1, f"one size for all snapshots: {sizes}")
+    print(f"audit png: {', '.join(summary)}; valid PNG (CRC, zlib, filters), theme page and card colours exact")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--source")
+    ap.add_argument("--workflows")
+    ap.add_argument("--privacy")
+    ap.add_argument("--png")
+    ap.add_argument("--any-author", action="store_true")
+    a = ap.parse_args()
+    if a.source:
+        audit_source(a.source)
+    if a.workflows:
+        audit_workflows(a.workflows)
+    if a.privacy:
+        audit_privacy(a.privacy, not a.any_author)
+    if a.png:
+        audit_png(a.png)
+
+
+if __name__ == "__main__":
+    main()

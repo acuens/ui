@@ -1,0 +1,89 @@
+# Acuens / ui
+
+[English](README.md)
+
+一个从零写成的纯 C99 矢量微 UI：自研 TrueType 光栅器、自研 SIMD 软件渲染器、自研窗口壳。
+它是 Acuens 桌面工具（进程管理器、图像浏览器、阅读器）的统一 UI 底座。
+
+- **冻结的 5 原语。** 控件每帧只产出一份扁平的指令流：`CLIP`（裁剪）、`RECT`（SDF 抗锯齿圆角矩形与 1px 描边）、
+  `PATH`（抗锯齿折线与多边形）、`GLYPH`（从 A8 图集贴字形）、`IMAGE`（RGBA8 图像，缩放、圆角、色调）。
+  现在由 CPU 后端绘制，将来可以由 GPU 后端绘制同一份指令流（见[架构文档](docs/ARCHITECTURE.md)）。
+- **自己的字体引擎，零字节内嵌字体。** 直接内存映射系统里的 `.ttf` / `.ttc` 并在本库中解析
+  （cmap 4 与 12、简单与复合字形、按索引或按家族名选择集合中的子字体），
+  用解析面积覆盖率光栅化进有界图集（1–4 MiB，按带 LRU 淘汰）。优先霞鹜文楷；
+  回退到 Segoe UI 与微软雅黑、DejaVu、SF 与 Menlo。每一次读取都做越界检查，畸形字体只会干净地失败。
+- **快且省。** 标量参考实现、SSE2、运行时选择的 AVX2（绝不全局 `-mavx2`）与 NEON，逐位一致。
+  基于瓦片哈希的脏矩形：未变化的帧不光栅、不贴图，静止窗口不占 CPU。
+- **为工具而生的控件。** 顶栏与分段标签、按钮（主要、次要、轻量、危险；悬停、按下、禁用、键盘焦点框）、
+  徽标、10 万行以上的虚拟表格（可排序表头、可拖拽列宽、树形行、平滑滚动、可拖拽滚动条、键盘导航、右键菜单）、
+  单行文本框（按码位编辑 UTF-8、选区、剪贴板、输入法组合态，候选框贴在光标下方）、实时折线图、
+  图像视口（以指针为中心 10%–1600% 缩放、mip 层级、棋盘格底纹）、矢量图标、弹出菜单、文件拖放。
+- **极薄的平台壳，只用系统库。** Win32（Per-Monitor DPI v2、深色标题栏、输入法、`TrackPopupMenuEx`）；
+  Linux 用 C99 直接说 X11 线协议（程序只链接 `libc.so.6`，没有 libX11、没有 libm）；
+  macOS 用 Cocoa 与 CoreGraphics（Retina、`NSMenu`）。
+- **Acuens 视觉。** 暖纸与墨黑两套主题；正文、界面与数字使用霞鹜文楷（等宽数字对齐），
+  等宽字体只用于技术读数。
+
+## 构建
+
+```sh
+./build.sh              # Demo、测试、审计
+./build.sh demo         # build/aui_demo（Windows 上是 build/aui_demo.exe）
+./build.sh test         # 单元测试、畸形字体、快照；Linux 上还有 ASan + UBSan 与 X11 线协议
+./build.sh demo-bench   # 性能基准
+./build.sh snapshot     # build/snapshots/*.png
+./build.sh audit        # 体积、依赖库、加固、源码规则、工作流、隐私
+```
+
+需要 C99 编译器：Linux 与 macOS 上用 gcc 或 clang，Windows 上用 MSYS2 或 Git Bash 里的 MinGW-w64 gcc（UCRT）。
+测试与审计需要 Python 3.8+（只用标准库）。`build.sh` 兼容 Bash 3.2（macOS）到 5.x。
+
+## 演示程序
+
+`build/aui_demo` 是一个小于 256 KB 的单文件便携程序：
+
+- 不带参数：打开窗口，三个标签页——总览与表格（实时折线图、可过滤 10 万个进程的搜索框、树形表格、
+  右键菜单、拖放文件）、自研字体排版（11–32 px 字号、等宽数字、已找到的字体与图集）、图像视口；
+  另有主题开关，以及用红框标出重绘区域的开关；
+- `--snapshot 目录`：不开窗口渲染 4 张 PNG（`demo-light.png`、`demo-dark.png`、`demo-type.png`、
+  `demo-image.png`，逻辑 1280 × 800，1.5 倍）；
+- `--bench`：1920 × 1080 的 10 万行表格整帧、一次脏矩形刷新、1000 个不同汉字的冷光栅与图集贴图吞吐、
+  SIMD 与标量参考实现的逐像素对比；
+- `--selftest`：内置自检；另有 `--font 文件`、`--mono 文件`、`--scale 倍数`、`--tab 序号`、`--dark`、`--frames 帧数`。
+
+## 用法
+
+```c
+#include "acuens_ui.h"
+
+static void frame(aui_ctx *ctx, void *user) {
+    aui_vec2 size = aui_size(ctx);
+    aui_rect all = {0, 0, size.x, size.y}, bar = aui_cut_top(&all, 52);
+    aui_draw_rect(ctx, all, 0, aui_theme_get(ctx)->page, 0, 0);
+    aui_text_box(ctx, aui_inset(bar, 16, 0), "你好，Acuens", 17, aui_theme_get(ctx)->ink, 0);
+    if (aui_button(ctx, (aui_rect){16, 70, 120, 32}, "深色", AUI_BTN_PRIMARY, 0))
+        aui_theme_set_dark(ctx, !aui_theme_get(ctx)->dark);
+    (void)user;
+}
+
+int main(int argc, char **argv) {
+    aui_ctx *ctx = aui_create();
+    aui_app app = {"Hello", 640, 400, NULL, frame, NULL, 0};
+    aui_main_args(&argc, &argv);
+    aui_font_autodetect(ctx);
+    return aui_run(ctx, &app);
+}
+```
+
+无窗口渲染：`aui_begin`、调用控件、`aui_end`，然后 `aui_render` 到任意 `aui_target`（BGRA8 或 RGBA8）；
+`aui_cmds` 返回指令流本身。
+
+## 限制
+
+- 只支持 TrueType 轮廓（CFF 的 `.otf` 字体会被跳过），没有微调（hinting），没有字距与 OpenType 排版；文字从左到右。
+- Linux：只支持本机 X11 套接字（不支持 TCP 显示），没有 X 输入法（XIM），剪贴板不支持 `INCR` 分段传输；弹出菜单由 UI 自绘。
+- macOS：Apple Silicon 版本由 CI 测试；二进制为临时签名（ad-hoc），未经公证。
+
+## 许可证
+
+MIT，见 [LICENSE](LICENSE)。

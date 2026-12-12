@@ -1,0 +1,802 @@
+/*
+ * aui_plat_win.c - the Windows shell: plain Win32. Per-Monitor DPI v2, immersive dark title
+ * bar, a top-down 32 bpp DIB section presented with BitBlt per dirty rectangle, an event
+ * driven loop (no frame, no CPU while nothing changes), UTF-16 text input with surrogate
+ * pairs, IME composition with the candidate window at the caret, clipboard, dropped files
+ * and native popup menus. Imports only KERNEL32, USER32, GDI32, IMM32, SHELL32, DWMAPI
+ * and the C runtime.
+ */
+#if defined(_WIN32)
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
+#include <windows.h>
+#include <dwmapi.h>
+#include <imm.h>
+#include <psapi.h>
+#include <shellapi.h>
+
+#include <stdio.h>
+
+#include "aui_internal.h"
+
+#ifndef WM_DPICHANGED
+#define WM_DPICHANGED 0x02E0
+#endif
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+/* ------------------------------------------------------------------ strings */
+
+static wchar_t *to_wide(const char *s) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    wchar_t *w;
+    if (n <= 0) return NULL;
+    w = malloc(sizeof(wchar_t) * (size_t)n);
+    if (w && MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n) <= 0) {
+        free(w);
+        return NULL;
+    }
+    return w;
+}
+
+static char *to_utf8(const wchar_t *w, int wlen) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, wlen, NULL, 0, NULL, NULL);
+    char *s;
+    if (n < 0) return NULL;
+    s = malloc((size_t)n + 1);
+    if (!s) return NULL;
+    if (n) WideCharToMultiByte(CP_UTF8, 0, w, wlen, s, n, NULL, NULL);
+    s[n] = 0;
+    if (wlen < 0 && n > 0) s[n - 1] = 0;
+    return s;
+}
+
+/* ------------------------------------------------------------------ files, time, memory */
+
+int aui_plat_map(const char *path, aui_mapped *m) {
+    wchar_t *w = to_wide(path);
+    HANDLE f, map;
+    LARGE_INTEGER sz;
+    void *p;
+    memset(m, 0, sizeof *m);
+    if (!w) return -1;
+    f = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(w);
+    if (f == INVALID_HANDLE_VALUE) return -1;
+    if (!GetFileSizeEx(f, &sz) || sz.QuadPart <= 12 || sz.QuadPart > 0x40000000) {
+        CloseHandle(f);
+        return -1;
+    }
+    map = CreateFileMappingW(f, NULL, PAGE_READONLY, 0, 0, NULL);
+    CloseHandle(f);
+    if (!map) return -1;
+    p = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
+    CloseHandle(map); /* the view keeps the mapping alive */
+    if (!p) return -1;
+    m->data = p;
+    m->size = (size_t)sz.QuadPart;
+    m->h0 = p;
+    return 0;
+}
+
+void aui_plat_unmap(aui_mapped *m) {
+    if (m->h0) UnmapViewOfFile(m->h0);
+    memset(m, 0, sizeof *m);
+}
+
+static int file_exists(const wchar_t *p) {
+    DWORD a = GetFileAttributesW(p);
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+int aui_plat_font_candidates(int style, char (*paths)[AUI_PATH_MAX], int max) {
+    static const wchar_t *ui[] = {L"LXGWWenKaiGBScreen.ttf", L"LXGWWenKaiScreen.ttf", L"LXGWWenKai-Regular.ttf",
+                                  L"segoeui.ttf", L"msyh.ttc", NULL};
+    static const wchar_t *mono[] = {L"LXGWWenKaiMonoGBScreen.ttf", L"LXGWWenKaiMonoScreen.ttf",
+                                    L"LXGWWenKaiMono-Regular.ttf", L"consola.ttf", L"msyh.ttc", NULL};
+    const wchar_t *const *names = style == AUI_FONT_MONO ? mono : ui;
+    wchar_t dirs[3][MAX_PATH], full[MAX_PATH * 2];
+    int nd = 0, n = 0, i, j;
+    DWORD k;
+    /* next to the program (portable fonts), the user's fonts, the system's fonts */
+    k = GetModuleFileNameW(NULL, dirs[nd], MAX_PATH);
+    if (k > 0 && k < MAX_PATH) {
+        wchar_t *sl = wcsrchr(dirs[nd], L'\\');
+        if (sl) {
+            *sl = 0;
+            nd++;
+        }
+    }
+    k = GetEnvironmentVariableW(L"LOCALAPPDATA", dirs[nd], MAX_PATH);
+    if (k > 0 && k < MAX_PATH - 32) {
+        wcscat(dirs[nd], L"\\Microsoft\\Windows\\Fonts");
+        nd++;
+    }
+    k = GetWindowsDirectoryW(dirs[nd], MAX_PATH);
+    if (k > 0 && k < MAX_PATH - 8) {
+        wcscat(dirs[nd], L"\\Fonts");
+        nd++;
+    }
+    for (i = 0; names[i] && n < max; i++)
+        for (j = 0; j < nd && n < max; j++) {
+            char *u;
+            _snwprintf(full, sizeof full / sizeof full[0], L"%ls\\%ls", dirs[j], names[i]);
+            full[sizeof full / sizeof full[0] - 1] = 0;
+            if (!file_exists(full)) continue;
+            u = to_utf8(full, -1);
+            if (u && strlen(u) < AUI_PATH_MAX) {
+                memcpy(paths[n++], u, strlen(u) + 1);
+                free(u);
+                break; /* this name found: next name */
+            }
+            free(u);
+        }
+    return n;
+}
+
+double aui_time(void) {
+    static LARGE_INTEGER freq;
+    LARGE_INTEGER c;
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart / (double)freq.QuadPart;
+}
+
+BOOL WINAPI K32GetProcessMemoryInfo(HANDLE process, PPROCESS_MEMORY_COUNTERS counters, DWORD cb);
+
+size_t aui_mem_rss(void) {
+    PROCESS_MEMORY_COUNTERS pmc;
+    memset(&pmc, 0, sizeof pmc);
+    pmc.cb = sizeof pmc;
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc)) return 0;
+    return (size_t)pmc.WorkingSetSize;
+}
+
+int aui_write_file(const char *path, const void *data, size_t n) {
+    wchar_t *w = to_wide(path);
+    HANDLE f;
+    DWORD put = 0;
+    BOOL ok;
+    if (!w) return -1;
+    f = CreateFileW(w, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(w);
+    if (f == INVALID_HANDLE_VALUE || n > 0x7FFFFFFF) {
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        return -1;
+    }
+    ok = WriteFile(f, data, (DWORD)n, &put, NULL);
+    CloseHandle(f);
+    return ok && put == n ? 0 : -1;
+}
+
+int aui_make_dir(const char *path) {
+    wchar_t *w = to_wide(path), *p;
+    DWORD a;
+    if (!w) return -1;
+    for (p = w; *p; p++) { /* parents first */
+        if ((*p == L'\\' || *p == L'/') && p > w && p[-1] != L':') {
+            wchar_t c = *p;
+            *p = 0;
+            CreateDirectoryW(w, NULL);
+            *p = c;
+        }
+    }
+    CreateDirectoryW(w, NULL);
+    a = GetFileAttributesW(w);
+    free(w);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) ? 0 : -1;
+}
+
+const char *aui_platform_name(void) { return "windows"; }
+
+void aui_main_args(int *argc, char ***argv) {
+    int n = 0, i;
+    LPWSTR *wa = CommandLineToArgvW(GetCommandLineW(), &n);
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    /* a GUI program started from a console has no standard handles: use the parent's console */
+    if ((out == NULL || out == INVALID_HANDLE_VALUE) && AttachConsole(ATTACH_PARENT_PROCESS)) {
+        if (freopen("CONOUT$", "w", stdout)) setvbuf(stdout, NULL, _IONBF, 0);
+        if (freopen("CONOUT$", "w", stderr)) setvbuf(stderr, NULL, _IONBF, 0);
+        SetConsoleOutputCP(CP_UTF8);
+    }
+    if (wa && n > 0) {
+        char **v = calloc((size_t)n + 1, sizeof(char *));
+        if (v) {
+            for (i = 0; i < n; i++) v[i] = to_utf8(wa[i], -1);
+            *argc = n;
+            *argv = v;
+        }
+        LocalFree(wa);
+    }
+}
+
+/* ------------------------------------------------------------------ window */
+
+typedef BOOL(WINAPI *dpi_ctx_fn)(HANDLE);
+typedef UINT(WINAPI *dpi_win_fn)(HWND);
+typedef UINT(WINAPI *dpi_sys_fn)(void);
+typedef BOOL(WINAPI *adjust_dpi_fn)(LPRECT, DWORD, BOOL, DWORD, UINT);
+
+typedef struct win {
+    HWND hwnd;
+    HDC mem;
+    HBITMAP dib, old;
+    uint8_t *bits;
+    int w, h;
+    float scale;
+    aui_ctx *ctx;
+    const aui_app *app;
+    int need_frame, closing, rendered, frames, dark, ime_on, cursor;
+    aui_irect ime_last;
+    HANDLE timer;
+    int timer_armed;
+    int tracking;
+    dpi_win_fn dpi_for_window;
+} win;
+
+static win g_win;
+
+static float window_scale(win *w) {
+    UINT dpi = 96;
+    if (w->dpi_for_window) dpi = w->dpi_for_window(w->hwnd);
+    else {
+        HDC dc = GetDC(NULL);
+        dpi = (UINT)GetDeviceCaps(dc, LOGPIXELSX);
+        ReleaseDC(NULL, dc);
+    }
+    return dpi ? (float)dpi / 96.0f : 1.0f;
+}
+
+static void set_dark_title(win *w, int dark) {
+    BOOL on = dark ? TRUE : FALSE;
+    if (FAILED(DwmSetWindowAttribute(w->hwnd, 20, &on, sizeof on))) /* DWMWA_USE_IMMERSIVE_DARK_MODE */
+        DwmSetWindowAttribute(w->hwnd, 19, &on, sizeof on);       /* Windows 10 before 20H1 */
+    w->dark = dark;
+}
+
+static void make_dib(win *w, int cw, int ch) {
+    BITMAPINFO bi;
+    void *bits = NULL;
+    if (cw < 1) cw = 1;
+    if (ch < 1) ch = 1;
+    if (w->dib && cw == w->w && ch == w->h) return;
+    if (w->dib) {
+        SelectObject(w->mem, w->old);
+        DeleteObject(w->dib);
+        w->dib = NULL;
+    }
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = cw;
+    bi.bmiHeader.biHeight = -ch; /* top-down */
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    w->dib = CreateDIBSection(w->mem, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!w->dib) {
+        w->bits = NULL;
+        return;
+    }
+    w->old = SelectObject(w->mem, w->dib);
+    w->bits = bits;
+    w->w = cw;
+    w->h = ch;
+    w->rendered = 0;
+    aui_invalidate_all(w->ctx);
+}
+
+static HCURSOR cursor_handle(int c) {
+    LPCWSTR id = IDC_ARROW;
+    switch (c) {
+    case AUI_CURSOR_IBEAM: id = IDC_IBEAM; break;
+    case AUI_CURSOR_HRESIZE: id = IDC_SIZEWE; break;
+    case AUI_CURSOR_HAND: id = IDC_HAND; break;
+    case AUI_CURSOR_MOVE: id = IDC_SIZEALL; break;
+    default: break;
+    }
+    return LoadCursorW(NULL, id);
+}
+
+static void clip_set(void *p, const char *utf8) {
+    win *w = p;
+    wchar_t *ws = to_wide(utf8);
+    size_t n;
+    HGLOBAL g;
+    if (!ws) return;
+    n = (wcslen(ws) + 1) * sizeof(wchar_t);
+    if (OpenClipboard(w->hwnd)) {
+        EmptyClipboard();
+        g = GlobalAlloc(GMEM_MOVEABLE, n);
+        if (g) {
+            void *d = GlobalLock(g);
+            if (d) {
+                memcpy(d, ws, n);
+                GlobalUnlock(g);
+                if (!SetClipboardData(CF_UNICODETEXT, g)) GlobalFree(g);
+            } else {
+                GlobalFree(g);
+            }
+        }
+        CloseClipboard();
+    }
+    free(ws);
+}
+
+static char *clip_get(void *p) {
+    win *w = p;
+    char *s = NULL;
+    if (!OpenClipboard(w->hwnd)) return NULL;
+    {
+        HANDLE h = GetClipboardData(CF_UNICODETEXT);
+        if (h) {
+            const wchar_t *ws = GlobalLock(h);
+            if (ws) {
+                s = to_utf8(ws, -1);
+                GlobalUnlock(h);
+            }
+        }
+    }
+    CloseClipboard();
+    return s;
+}
+
+static int mods_now(void) {
+    int m = 0;
+    if (GetKeyState(VK_SHIFT) & 0x8000) m |= AUI_MOD_SHIFT;
+    if (GetKeyState(VK_CONTROL) & 0x8000) m |= AUI_MOD_CTRL;
+    if (GetKeyState(VK_MENU) & 0x8000) m |= AUI_MOD_ALT;
+    if ((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) m |= AUI_MOD_SUPER;
+    return m;
+}
+
+static int map_vk(WPARAM vk) {
+    if (vk >= 'A' && vk <= 'Z') return AUI_KEY_A + (int)(vk - 'A');
+    if (vk >= '0' && vk <= '9') return AUI_KEY_0 + (int)(vk - '0');
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) return AUI_KEY_0 + (int)(vk - VK_NUMPAD0);
+    if (vk >= VK_F1 && vk <= VK_F12) return AUI_KEY_F1 + (int)(vk - VK_F1);
+    switch (vk) {
+    case VK_LEFT: return AUI_KEY_LEFT;
+    case VK_RIGHT: return AUI_KEY_RIGHT;
+    case VK_UP: return AUI_KEY_UP;
+    case VK_DOWN: return AUI_KEY_DOWN;
+    case VK_HOME: return AUI_KEY_HOME;
+    case VK_END: return AUI_KEY_END;
+    case VK_PRIOR: return AUI_KEY_PAGEUP;
+    case VK_NEXT: return AUI_KEY_PAGEDOWN;
+    case VK_BACK: return AUI_KEY_BACKSPACE;
+    case VK_DELETE: return AUI_KEY_DELETE;
+    case VK_RETURN: return AUI_KEY_ENTER;
+    case VK_ESCAPE: return AUI_KEY_ESCAPE;
+    case VK_TAB: return AUI_KEY_TAB;
+    case VK_SPACE: return AUI_KEY_SPACE;
+    case VK_OEM_PLUS: case VK_ADD: return AUI_KEY_PLUS;
+    case VK_OEM_MINUS: case VK_SUBTRACT: return AUI_KEY_MINUS;
+    default: return 0;
+    }
+}
+
+static void present(win *w, const aui_irect *r, int n) {
+    HDC dc = GetDC(w->hwnd);
+    int i;
+    for (i = 0; i < n; i++) BitBlt(dc, r[i].x, r[i].y, r[i].w, r[i].h, w->mem, r[i].x, r[i].y, SRCCOPY);
+    ReleaseDC(w->hwnd, dc);
+}
+
+static void update_ime(win *w) {
+    aui_irect c;
+    int want = aui_ime_rect(w->ctx, &c);
+    if (want != w->ime_on) { /* the IME only where text can be typed */
+        ImmAssociateContextEx(w->hwnd, NULL, want ? IACE_DEFAULT : 0);
+        w->ime_on = want;
+        memset(&w->ime_last, 0xFF, sizeof w->ime_last);
+    }
+    if (want && memcmp(&c, &w->ime_last, sizeof c)) {
+        HIMC imc = ImmGetContext(w->hwnd);
+        if (imc) {
+            COMPOSITIONFORM cf;
+            CANDIDATEFORM cand;
+            cf.dwStyle = CFS_POINT;
+            cf.ptCurrentPos.x = c.x;
+            cf.ptCurrentPos.y = c.y;
+            memset(&cf.rcArea, 0, sizeof cf.rcArea);
+            ImmSetCompositionWindow(imc, &cf);
+            cand.dwIndex = 0;
+            cand.dwStyle = CFS_EXCLUDE;
+            cand.ptCurrentPos.x = c.x;
+            cand.ptCurrentPos.y = c.y + c.h;
+            cand.rcArea.left = c.x;
+            cand.rcArea.top = c.y;
+            cand.rcArea.right = c.x + c.w;
+            cand.rcArea.bottom = c.y + c.h;
+            ImmSetCandidateWindow(imc, &cand);
+            ImmReleaseContext(w->hwnd, imc);
+        }
+        w->ime_last = c;
+    }
+}
+
+static void do_frame(win *w) {
+    aui_target t;
+    aui_irect rects[AUI_MAX_DIRTY];
+    const aui_menu_item *items;
+    int n, mi;
+    float mx, my;
+    if (!w->bits) return;
+    aui_begin(w->ctx, w->w, w->h, w->scale, aui_time());
+    if (w->app->frame) w->app->frame(w->ctx, w->app->user);
+    aui_end(w->ctx);
+    t.pixels = w->bits;
+    t.w = w->w;
+    t.h = w->h;
+    t.stride = w->w * 4;
+    t.format = AUI_PIX_BGRA8;
+    n = aui_render(w->ctx, &t, rects, AUI_MAX_DIRTY);
+    if (n) present(w, rects, n);
+    w->rendered = 1;
+    w->frames++;
+    if (aui_theme_get(w->ctx)->dark != w->dark) set_dark_title(w, aui_theme_get(w->ctx)->dark);
+    if (aui_cursor(w->ctx) != w->cursor) {
+        POINT p;
+        RECT cr;
+        w->cursor = aui_cursor(w->ctx);
+        GetCursorPos(&p);
+        ScreenToClient(w->hwnd, &p);
+        GetClientRect(w->hwnd, &cr);
+        if (PtInRect(&cr, p) && GetForegroundWindow() == w->hwnd) SetCursor(cursor_handle(w->cursor));
+    }
+    update_ime(w);
+    if (aui_quit_requested(w->ctx) || (w->app->exit_after_frames > 0 && w->frames >= w->app->exit_after_frames))
+        PostMessageW(w->hwnd, WM_CLOSE, 0, 0);
+    /* a native popup menu asked for by the frame: modal, its choice comes back as input */
+    if (aui_ctx_take_menu(w->ctx, &items, &n, &mx, &my)) {
+        HMENU m = CreatePopupMenu();
+        POINT p;
+        for (mi = 0; mi < n; mi++) {
+            wchar_t *lw;
+            if (items[mi].flags & AUI_MENU_SEPARATOR) {
+                AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+                continue;
+            }
+            lw = to_wide(items[mi].label);
+            AppendMenuW(m, MF_STRING | ((items[mi].flags & AUI_MENU_DISABLED) ? MF_GRAYED : 0), (UINT_PTR)(mi + 1), lw ? lw : L"");
+            free(lw);
+        }
+        p.x = (LONG)mx;
+        p.y = (LONG)my;
+        ClientToScreen(w->hwnd, &p);
+        mi = (int)TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN, p.x, p.y, w->hwnd, NULL);
+        DestroyMenu(m);
+        aui_in_menu(w->ctx, mi > 0 && mi <= n ? items[mi - 1].id : -1);
+        w->need_frame = 1;
+    }
+}
+
+static void ime_string(HWND h, DWORD kind, aui_ctx *ctx, int result) {
+    HIMC imc = ImmGetContext(h);
+    LONG bytes;
+    if (!imc) return;
+    bytes = ImmGetCompositionStringW(imc, kind, NULL, 0);
+    if (bytes >= 0) {
+        wchar_t *ws = malloc((size_t)bytes + sizeof(wchar_t));
+        if (ws) {
+            char *u;
+            ImmGetCompositionStringW(imc, kind, ws, (DWORD)bytes);
+            ws[bytes / (LONG)sizeof(wchar_t)] = 0;
+            u = to_utf8(ws, -1);
+            if (u) {
+                if (result) {
+                    aui_in_ime(ctx, "", 0);
+                    if (u[0]) aui_in_text(ctx, u);
+                } else {
+                    /* caret inside the composition: UTF-16 units to UTF-8 bytes */
+                    LONG cur = ImmGetCompositionStringW(imc, GCS_CURSORPOS, NULL, 0);
+                    char *pre;
+                    int cb = (int)strlen(u);
+                    if (cur >= 0 && cur <= bytes / (LONG)sizeof(wchar_t)) {
+                        pre = to_utf8(ws, (int)cur);
+                        if (pre) {
+                            cb = (int)strlen(pre);
+                            free(pre);
+                        }
+                    }
+                    aui_in_ime(ctx, u, cb);
+                }
+                free(u);
+            }
+            free(ws);
+        }
+    }
+    ImmReleaseContext(h, imc);
+}
+
+static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    win *w = &g_win;
+    aui_ctx *ctx = w->ctx;
+    switch (msg) {
+    case WM_CLOSE:
+        w->closing = 1;
+        DestroyWindow(h);
+        return 0;
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_SIZE:
+        if (wp != SIZE_MINIMIZED) {
+            make_dib(w, LOWORD(lp), HIWORD(lp));
+            w->need_frame = 1;
+            if (w->bits) do_frame(w); /* live resize: draw now */
+        }
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        if (w->bits && !w->rendered) do_frame(w);
+        if (w->bits)
+            BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right - ps.rcPaint.left, ps.rcPaint.bottom - ps.rcPaint.top,
+                   w->mem, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_DPICHANGED: {
+        const RECT *r = (const RECT *)lp;
+        w->scale = (float)LOWORD(wp) / 96.0f;
+        SetWindowPos(h, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        aui_invalidate_all(ctx);
+        w->need_frame = 1;
+        return 0;
+    }
+    case WM_GETMINMAXINFO: {
+        MINMAXINFO *mm = (MINMAXINFO *)lp;
+        mm->ptMinTrackSize.x = (LONG)(640 * (w->scale > 0 ? w->scale : 1));
+        mm->ptMinTrackSize.y = (LONG)(420 * (w->scale > 0 ? w->scale : 1));
+        return 0;
+    }
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT) {
+            SetCursor(cursor_handle(w->cursor));
+            return TRUE;
+        }
+        break;
+    case WM_MOUSEMOVE:
+        if (!w->tracking) {
+            TRACKMOUSEEVENT tme;
+            tme.cbSize = sizeof tme;
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = h;
+            tme.dwHoverTime = 0;
+            TrackMouseEvent(&tme);
+            w->tracking = 1;
+        }
+        aui_in_mouse_move(ctx, (float)(short)LOWORD(lp), (float)(short)HIWORD(lp));
+        w->need_frame = 1;
+        return 0;
+    case WM_MOUSELEAVE:
+        w->tracking = 0;
+        aui_in_mouse_leave(ctx);
+        w->need_frame = 1;
+        return 0;
+    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN:
+    case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MBUTTONUP: {
+        int b = (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP) ? AUI_MOUSE_LEFT
+                : (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP) ? AUI_MOUSE_RIGHT : AUI_MOUSE_MIDDLE;
+        int down = msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN;
+        aui_in_mouse_move(ctx, (float)(short)LOWORD(lp), (float)(short)HIWORD(lp));
+        ctx->mods = mods_now();
+        aui_in_mouse_button(ctx, b, down);
+        if (down) SetCapture(h);
+        else if (!(wp & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON))) ReleaseCapture();
+        w->need_frame = 1;
+        return 0;
+    }
+    case WM_MOUSEWHEEL:
+        aui_in_wheel(ctx, 0, (float)(short)HIWORD(wp) / (float)WHEEL_DELTA);
+        w->need_frame = 1;
+        return 0;
+    case WM_MOUSEHWHEEL:
+        aui_in_wheel(ctx, (float)(short)HIWORD(wp) / (float)WHEEL_DELTA, 0);
+        w->need_frame = 1;
+        return 0;
+    case WM_KEYDOWN: case WM_SYSKEYDOWN: case WM_KEYUP: case WM_SYSKEYUP: {
+        int k = map_vk(wp), down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+        if (k) {
+            aui_in_key(ctx, k, down, mods_now());
+            w->need_frame = 1;
+        }
+        if (msg == WM_SYSKEYDOWN && wp == VK_F4) break; /* Alt+F4 */
+        if (msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) break;
+        return 0;
+    }
+    case WM_CHAR: {
+        static wchar_t hi;
+        wchar_t c = (wchar_t)wp, pair[3];
+        char *u;
+        if (c >= 0xD800 && c < 0xDC00) { /* first half of a surrogate pair */
+            hi = c;
+            return 0;
+        }
+        if (c < 0x20 || c == 0x7F) return 0;
+        if (c >= 0xDC00 && c < 0xE000) {
+            if (!hi) return 0;
+            pair[0] = hi;
+            pair[1] = c;
+            pair[2] = 0;
+        } else {
+            pair[0] = c;
+            pair[1] = 0;
+        }
+        hi = 0;
+        u = to_utf8(pair, -1);
+        if (u) {
+            aui_in_text(ctx, u);
+            free(u);
+        }
+        w->need_frame = 1;
+        return 0;
+    }
+    case WM_IME_SETCONTEXT:
+        lp &= ~(LPARAM)ISC_SHOWUICOMPOSITIONWINDOW; /* the composition is drawn by the text field */
+        break;
+    case WM_IME_STARTCOMPOSITION:
+        w->need_frame = 1;
+        return 0;
+    case WM_IME_COMPOSITION:
+        if (lp & GCS_RESULTSTR) ime_string(h, GCS_RESULTSTR, ctx, 1);
+        if (lp & GCS_COMPSTR) ime_string(h, GCS_COMPSTR, ctx, 0);
+        w->need_frame = 1;
+        return 0;
+    case WM_IME_ENDCOMPOSITION:
+        aui_in_ime(ctx, "", 0);
+        w->need_frame = 1;
+        return 0;
+    case WM_SETFOCUS: case WM_KILLFOCUS:
+        aui_in_focus(ctx, msg == WM_SETFOCUS);
+        w->need_frame = 1;
+        return 0;
+    case WM_DROPFILES: {
+        HDROP d = (HDROP)wp;
+        UINT n = DragQueryFileW(d, 0xFFFFFFFF, NULL, 0), i;
+        char *paths[AUI_DROP_MAX];
+        int k = 0;
+        for (i = 0; i < n && k < AUI_DROP_MAX; i++) {
+            UINT len = DragQueryFileW(d, i, NULL, 0);
+            wchar_t *ws = malloc(sizeof(wchar_t) * (len + 1));
+            if (!ws) continue;
+            DragQueryFileW(d, i, ws, len + 1);
+            paths[k] = to_utf8(ws, -1);
+            free(ws);
+            if (paths[k]) k++;
+        }
+        DragFinish(d);
+        if (k) {
+            aui_in_drop(ctx, (const char *const *)paths, k);
+            if (w->app->on_drop_files) w->app->on_drop_files(ctx, w->app->user, (const char *const *)paths, k);
+        }
+        while (k > 0) free(paths[--k]);
+        w->need_frame = 1;
+        return 0;
+    }
+    default: break;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+int aui_run(aui_ctx *ctx, const aui_app *app) {
+    win *w = &g_win;
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    WNDCLASSEXW wc;
+    RECT r;
+    DWORD style = WS_OVERLAPPEDWINDOW, exstyle = 0;
+    UINT dpi = 96;
+    wchar_t *title;
+    dpi_ctx_fn set_ctx = NULL;
+    dpi_sys_fn dpi_sys = NULL;
+    adjust_dpi_fn adjust = NULL;
+    MSG msg;
+    if (!ctx || !app) return 1;
+    memset(w, 0, sizeof *w);
+    w->ctx = ctx;
+    w->app = app;
+    w->ime_on = -1;
+    ctx->native_menus = 1;
+    ctx->plat = w;
+    ctx->clip_set = clip_set;
+    ctx->clip_get = clip_get;
+    /* Per-Monitor DPI v2 where it exists (Windows 10 1703+), system DPI before that */
+    if (user32) {
+        set_ctx = (dpi_ctx_fn)(void (*)(void))GetProcAddress(user32, "SetProcessDpiAwarenessContext");
+        w->dpi_for_window = (dpi_win_fn)(void (*)(void))GetProcAddress(user32, "GetDpiForWindow");
+        dpi_sys = (dpi_sys_fn)(void (*)(void))GetProcAddress(user32, "GetDpiForSystem");
+        adjust = (adjust_dpi_fn)(void (*)(void))GetProcAddress(user32, "AdjustWindowRectExForDpi");
+    }
+    if (!set_ctx || !set_ctx((HANDLE)(intptr_t)-4)) SetProcessDPIAware();
+    if (dpi_sys) dpi = dpi_sys();
+    else {
+        HDC dc = GetDC(NULL);
+        dpi = (UINT)GetDeviceCaps(dc, LOGPIXELSX);
+        ReleaseDC(NULL, dc);
+    }
+    w->scale = dpi ? (float)dpi / 96.0f : 1.0f;
+    memset(&wc, 0, sizeof wc);
+    wc.cbSize = sizeof wc;
+    wc.lpfnWndProc = wndproc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.hIcon = LoadIconW(NULL, IDI_APPLICATION);
+    wc.lpszClassName = L"AcuensUI";
+    if (!RegisterClassExW(&wc)) return 1;
+    r.left = r.top = 0;
+    r.right = (LONG)((float)(app->width > 0 ? app->width : 1100) * w->scale);
+    r.bottom = (LONG)((float)(app->height > 0 ? app->height : 720) * w->scale);
+    if (adjust) adjust(&r, style, FALSE, exstyle, dpi);
+    else AdjustWindowRectEx(&r, style, FALSE, exstyle);
+    title = to_wide(app->title ? app->title : "Acuens UI");
+    w->mem = CreateCompatibleDC(NULL);
+    w->hwnd = CreateWindowExW(exstyle, wc.lpszClassName, title ? title : L"Acuens UI", style, CW_USEDEFAULT, CW_USEDEFAULT,
+                              r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
+    free(title);
+    if (!w->hwnd) return 1;
+    w->scale = window_scale(w);
+    set_dark_title(w, aui_theme_get(ctx)->dark);
+    DragAcceptFiles(w->hwnd, TRUE);
+    w->timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!w->timer) w->timer = CreateWaitableTimerW(NULL, TRUE, NULL);
+    ShowWindow(w->hwnd, SW_SHOWDEFAULT);
+    GetClientRect(w->hwnd, &r);
+    make_dib(w, r.right - r.left, r.bottom - r.top);
+    w->need_frame = 1;
+    for (;;) {
+        double wait;
+        DWORD res;
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) goto done;
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (w->closing) break;
+        if (w->need_frame) {
+            w->need_frame = 0;
+            do_frame(w);
+            wait = aui_next_frame(ctx);
+            if (wait >= 0 && w->timer) {
+                LARGE_INTEGER due;
+                due.QuadPart = -(LONGLONG)(wait * 1e7) - 1;
+                w->timer_armed = SetWaitableTimer(w->timer, &due, 0, NULL, NULL, FALSE) != 0;
+            } else if (w->timer_armed) {
+                CancelWaitableTimer(w->timer);
+                w->timer_armed = 0;
+            }
+            continue; /* input that arrived during the frame */
+        }
+        /* nothing to draw: sleep until a message or the frame timer */
+        res = MsgWaitForMultipleObjectsEx(w->timer_armed ? 1 : 0, &w->timer, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (w->timer_armed && res == WAIT_OBJECT_0) {
+            w->timer_armed = 0;
+            w->need_frame = 1;
+        }
+    }
+done:
+    if (w->timer) CloseHandle(w->timer);
+    if (w->dib) {
+        SelectObject(w->mem, w->old);
+        DeleteObject(w->dib);
+    }
+    DeleteDC(w->mem);
+    ctx->clip_set = NULL;
+    ctx->clip_get = NULL;
+    ctx->native_menus = 0;
+    return 0;
+}
+
+#endif /* _WIN32 */

@@ -1,0 +1,102 @@
+# Acuens / ui
+
+[中文](README_CN.md)
+
+A vector micro UI in pure C99, written from scratch: its own TrueType rasterizer, its own
+SIMD software renderer, its own window shells. It is the UI base of the Acuens desktop
+tools (a process manager, an image viewer, a reader).
+
+- **Five frozen primitives.** Widgets produce a flat display list of `CLIP`, `RECT`
+  (SDF anti-aliased rounded rectangles with a 1 px stroke), `PATH` (anti-aliased polylines
+  and polygons), `GLYPH` (from an A8 atlas) and `IMAGE` (RGBA8, scaled, rounded, tinted).
+  The CPU backend draws them today; a GPU backend can draw the same list tomorrow
+  ([architecture](docs/ARCHITECTURE.md)).
+- **Its own fonts, none embedded.** `.ttf` and `.ttc` files of the system are memory-mapped
+  and parsed here (cmap 4 and 12, simple and compound glyphs, collections by index or by
+  family name), rasterized by analytic area coverage into a bounded atlas (1 to 4 MiB, LRU
+  by bands). LXGW WenKai first; Segoe UI and Microsoft YaHei, DejaVu, SF and Menlo as
+  fallbacks. Every read is bounds-checked; malformed fonts fail cleanly.
+- **Fast and frugal.** Scalar reference, SSE2, AVX2 chosen at run time (never a global
+  `-mavx2`) and NEON, bit-identical. Dirty rectangles from tile hashes: an unchanged frame
+  costs no raster and no copy, a static window no CPU.
+- **Widgets for tools.** Top bar and segmented tabs, buttons (primary, secondary, subtle,
+  danger; hover, pressed, disabled, focus ring), badges, a virtual table for 100,000+ rows
+  (sortable header, resizable columns, tree rows, smooth scrolling, draggable scroll bar,
+  keyboard, context menu), a text field (UTF-8 by code point, selection, clipboard, IME
+  composition with the candidate window at the caret), sparklines, an image viewport
+  (10 %–1600 % around the pointer, mip levels, checkerboard), vector icons, popup menus,
+  dropped files.
+- **Thin shells, system libraries only.** Win32 (Per-Monitor DPI v2, dark title bar, IME,
+  `TrackPopupMenuEx`); X11 spoken over its socket in C99 (the Linux program links
+  `libc.so.6` only, no libX11, no libm); Cocoa and CoreGraphics on macOS (Retina, `NSMenu`).
+- **The Acuens look.** Warm paper and ink-black themes, LXGW WenKai for text and numbers
+  (tabular digits), the monospace face only for technical readouts.
+
+## Build
+
+```sh
+./build.sh              # demo, tests, audit
+./build.sh demo         # build/aui_demo (build/aui_demo.exe on Windows)
+./build.sh test         # unit tests, malformed fonts, snapshots; on Linux ASan + UBSan and the X11 wire protocol
+./build.sh demo-bench   # timings
+./build.sh snapshot     # build/snapshots/*.png
+./build.sh audit        # size, libraries, hardening, source rules, workflows, privacy
+```
+
+A C99 compiler: gcc or clang on Linux and macOS, MinGW-w64 gcc (UCRT) on Windows from MSYS2
+or Git Bash. Python 3.8+ (standard library only) for the tests and the audit. `build.sh`
+runs under Bash 3.2 (macOS) to 5.x.
+
+## The demo
+
+`build/aui_demo` is one portable file under 256 KB:
+
+- no arguments: the window, with three tabs — overview and table (live sparklines, a
+  search field that filters 100,000 processes, the tree table, a context menu, dropped
+  files), typography (sizes 11 to 32 px, tabular digits, the fonts found and the atlas),
+  and the image viewport; a theme switch and a switch that frames the redrawn regions in red;
+- `--snapshot DIR`: four PNG files rendered without a window (`demo-light.png`,
+  `demo-dark.png`, `demo-type.png`, `demo-image.png`, 1280 × 800 at 1.5×);
+- `--bench`: the 100,000-row table frame at 1920 × 1080, a dirty refresh, 1000 distinct
+  Hanzi cold and from the atlas, SIMD against the scalar reference;
+- `--selftest`: built-in checks; also `--font FILE`, `--mono FILE`, `--scale S`,
+  `--tab N`, `--dark`, `--frames N`.
+
+## Using it
+
+```c
+#include "acuens_ui.h"
+
+static void frame(aui_ctx *ctx, void *user) {
+    aui_vec2 size = aui_size(ctx);
+    aui_rect all = {0, 0, size.x, size.y}, bar = aui_cut_top(&all, 52);
+    aui_draw_rect(ctx, all, 0, aui_theme_get(ctx)->page, 0, 0);
+    aui_text_box(ctx, aui_inset(bar, 16, 0), "你好，Acuens", 17, aui_theme_get(ctx)->ink, 0);
+    if (aui_button(ctx, (aui_rect){16, 70, 120, 32}, "深色", AUI_BTN_PRIMARY, 0))
+        aui_theme_set_dark(ctx, !aui_theme_get(ctx)->dark);
+    (void)user;
+}
+
+int main(int argc, char **argv) {
+    aui_ctx *ctx = aui_create();
+    aui_app app = {"Hello", 640, 400, NULL, frame, NULL, 0};
+    aui_main_args(&argc, &argv);
+    aui_font_autodetect(ctx);
+    return aui_run(ctx, &app);
+}
+```
+
+Headless: `aui_begin`, your widgets, `aui_end`, then `aui_render` into any `aui_target`
+(BGRA8 or RGBA8); `aui_cmds` gives the display list itself.
+
+## Limits
+
+- TrueType outlines only (CFF `.otf` fonts are skipped), no hinting, no kerning or OpenType
+  shaping; left-to-right text.
+- Linux: local X11 sockets only (no TCP displays), no X input method (XIM), no `INCR`
+  clipboard transfers; the popup menu is drawn by the UI.
+- macOS: Apple silicon builds are tested by CI; the binary is ad-hoc signed, not notarized.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
