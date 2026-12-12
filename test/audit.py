@@ -9,10 +9,10 @@
                                           artifacts kept one day, release with a separate publish job
     audit.py --privacy .                  personal paths, tokens, keys and e-mail addresses in files,
                                           git objects and commits; commit identity; file modes
-    audit.py --png DIR                    the six snapshots: valid PNG (CRC, zlib, filters decoded
+    audit.py --png DIR                    the seven snapshots: valid PNG (CRC, zlib, filters decoded
                                           here), size, theme colours at known pixels, the 1-pixel
                                           window border, the title bar buttons, the context menu,
-                                          the tooltip
+                                          the tooltip, the icons and cursors page
 """
 import argparse
 import os
@@ -41,6 +41,7 @@ def read(root, path):
 # ---------------------------------------------------------------- source
 
 LAYOUT = ["include/acuens_ui.h", "src/aui_internal.h", "src/aui_ttf.c", "src/aui_cmd.c", "src/aui_rast.c", "src/aui_ui.c",
+          "src/aui_svg.c", "src/aui_cursor.c",
           "src/aui_plat_win.c", "src/aui_plat_x11.c", "src/aui_plat_mac.m", "examples/aui_demo.c", "test/test_core.c",
           "test/x11_mock_test.py", "test/audit.py", ".github/workflows/ci.yml", ".github/workflows/release.yml", "build.sh",
           "docs/ARCHITECTURE.md", "LICENSE", "README.md", "README_CN.md"]
@@ -90,6 +91,24 @@ def audit_source(root):
         t = read(root, p)
         for api in apis:
             check(api not in t, f"{p}: {api} (popup menus are drawn by the UI)")
+    # the vector data holds geometry and nothing else: every string of the cursors is SVG path
+    # data, and the icon table is the header's icon names, each with its path
+    svgchars = re.compile(r"[MmLlHhVvCcSsQqTtAaZz0-9.,\- |#*]*")
+    literal = re.compile(r'"((?:[^"\\\n]|\\.)*)"')  # a C string literal, as written
+    code = re.sub(r"/\*.*?\*/|^#include[^\n]*", "", read(root, "src/aui_cursor.c"), flags=re.S | re.M)  # no comments, no includes
+    lits = literal.findall(code)
+    check(len(lits) >= 12, f"src/aui_cursor.c: the twelve cursor shapes found ({len(lits)} strings)")
+    for lit in lits:
+        check(svgchars.fullmatch(lit) is not None, f"src/aui_cursor.c: a string that is not SVG path data: {lit[:40]}")
+    svg = read(root, "src/aui_svg.c")
+    m = re.search(r"static const char ICONS\[\] =(.*?);\n", svg, re.S)
+    check(m is not None, "src/aui_svg.c: the icon table")
+    blob = "".join(literal.findall(m.group(1))).split("\\0")[:-1]  # name, path, name, path ...
+    enum = re.search(r"enum aui_icon \{(.*?)\};", hdr, re.S).group(1)
+    want = [n.lower().replace("_", "-") for n in re.findall(r"AUI_ICON_(\w+)", enum) if n != "COUNT"]
+    check(blob[0::2] == want, f"the icon table's names are the header's icons, in order ({len(blob) // 2} of {len(want)})")
+    for name, path in zip(blob[0::2], blob[1::2]):
+        check(svgchars.fullmatch(path) is not None, f"icon {name}: its path is SVG path data only")
     rast = read(root, "src/aui_rast.c")
     check('__attribute__((target("avx2")))' in rast, "AVX2 code compiled per function (target attribute)")
     check("cpu_has_avx2" in rast and "xgetbv" in rast, "AVX2 chosen at run time (CPUID and XGETBV)")
@@ -120,7 +139,8 @@ def audit_source(root):
         with open(os.path.join(root, f), "rb") as fh:
             check(b"\r" not in fh.read(), f"{f}: LF line endings")
     print(f"audit source: layout, public header (stddef.h, stdint.h), the five primitives, {len(sources)} C sources "
-          f"without third-party headers, _GNU_SOURCE or libm, no native popup menu, AVX2 per function with run-time dispatch, "
+          f"without third-party headers, _GNU_SOURCE or libm, no native popup menu, icons and cursors that are geometry only, "
+          f"AVX2 per function with run-time dispatch, "
           f"C99 -Wall -Wextra -Werror, Bash 3.2-safe build.sh, LF ({checks} checks)")
 
 
@@ -318,7 +338,7 @@ DARK = {"page": (0x0B, 0x0D, 0x0E), "canvas": (0x11, 0x13, 0x15), "border": (69,
 
 def audit_png(d):
     themes = {"demo-light.png": LIGHT, "demo-dark.png": DARK, "demo-type.png": LIGHT, "demo-image.png": DARK,
-              "demo-menu.png": LIGHT, "demo-tooltip.png": LIGHT}
+              "demo-menu.png": LIGHT, "demo-tooltip.png": LIGHT, "demo-icons.png": LIGHT}
     cards = ("demo-light.png", "demo-dark.png", "demo-menu.png", "demo-tooltip.png")  # the overview: a card at (24, 74)
     sizes, summary = set(), []
     for name, th in themes.items():
@@ -400,10 +420,30 @@ def audit_png(d):
                     n = n + 1 if tuple(rows[y][x * ch:x * ch + 3]) == line else 0
                     outline = max(outline, n)
             check(outline >= int(60 * s), f"{name}: the tooltip card's outline ({outline} pixels in a row)")
+        if name == "demo-icons.png":
+            # the fourth tab: 61 icons in a grid of 76 x 62 cells, sixteen a row, each with ink in its
+            # 22-unit box; the PROGRESS and WAIT cards below with the clay of their arcs
+            empty = []
+            for i in range(61):
+                x0, y0 = 32 + (i % 16) * 76 + 25, 108 + (i // 16) * 62 + 8
+                ink = sum(1 for y in range(int(y0 * s), int((y0 + 22) * s)) for x in range(int(x0 * s), int((x0 + 22) * s))
+                          if max(rows[y][x * ch:x * ch + 3]) < 110)
+                if ink < 8:
+                    empty.append(i)
+            check(not empty, f"{name}: every icon of the grid drawn (empty cells {empty})")
+            top = 54 + 4 * 62
+            cy, chh = 66 + top + 12 + 12 + 30, (720 - top - 12 - 24 - 30 - 12) / 2
+            cw = (1216 - 60) / 6
+            for card in (10, 11):
+                x0, y0 = 32 + (card % 6) * (cw + 12), cy + (card // 6) * (chh + 12)
+                clay = sum(1 for y in range(int(y0 * s), int((y0 + chh) * s)) for x in range(int(x0 * s), int((x0 + cw) * s))
+                           if all(abs(a - b) <= 24 for a, b in zip(rows[y][x * ch:x * ch + 3], (0xA8, 0x4C, 0x12))))
+                check(clay >= 40, f"{name}: the {'PROGRESS' if card == 10 else 'WAIT'} cursor's clay arcs ({clay} pixels)")
         summary.append(f"{name} {w}x{h} {len(colours)} colours")
     check(len(sizes) == 1, f"one size for all snapshots: {sizes}")
     print(f"audit png: {', '.join(summary)}; valid PNG (CRC, zlib, filters), theme page and card colours exact, 1-pixel "
-          f"window border, title bar buttons, the context menu's hovered and danger items, the tooltip's card, text and outline")
+          f"window border, title bar buttons, the context menu's hovered and danger items, the tooltip's card, text and outline, "
+          f"the 61 icons and the animated cursors' clay")
 
 
 def main():

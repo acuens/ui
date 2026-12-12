@@ -25,7 +25,7 @@ cd "$(dirname "$0")"
 DEMO_MAX=262144   # bytes (256 KB)
 MACOS_MIN=12.0    # oldest macOS the demo runs on, whatever SDK builds it
 GLIBC_MAX=2.34    # newest glibc symbol version the Linux program may need
-CORE_SRC=(src/aui_ttf.c src/aui_cmd.c src/aui_rast.c src/aui_ui.c)
+CORE_SRC=(src/aui_ttf.c src/aui_cmd.c src/aui_rast.c src/aui_ui.c src/aui_svg.c src/aui_cursor.c)
 WARN=(-std=c99 -O2 -Wall -Wextra -Werror -ffp-contract=off -Iinclude)
 
 die() { echo "build.sh: $*" >&2; exit 1; }

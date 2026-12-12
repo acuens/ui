@@ -6,7 +6,7 @@
  * abstract namespace; MIT-MAGIC-COOKIE-1 from $XAUTHORITY or ~/.Xauthority. Requests:
  * CreateWindow, MapWindow, CreateGC, PutImage cut to the server's maximum request length,
  * InternAtom, ChangeProperty (_NET_WM_NAME in UTF-8, WM_PROTOCOLS / WM_DELETE_WINDOW),
- * GetKeyboardMapping, GetProperty (Xft.dpi), the cursor font, CLIPBOARD both ways and XDND
+ * GetKeyboardMapping, GetProperty (Xft.dpi), RENDER cursors, CLIPBOARD both ways and XDND
  * drops. No _GNU_SOURCE: glibc 2.38+ would redirect symbols past GLIBC_2.34.
  *
  * Without decorations (the default) _MOTIF_WM_HINTS asks the window manager for no frame;
@@ -14,6 +14,11 @@
  * hands the move or resize to the window manager with _NET_WM_MOVERESIZE (EWMH), so that it
  * stays the window manager's own. Maximize and restore go through _NET_WM_STATE, minimize
  * through WM_CHANGE_STATE (ICCCM).
+ *
+ * Cursors: with the RENDER extension (0.5 or later, an ARGB32 picture format) the UI's
+ * vector cursors are uploaded once into depth-32 pixmaps and made ARGB cursors with
+ * RenderCreateCursor; the animated ones turn by ChangeWindowAttributes alone, every 50 ms
+ * from the poll timeout. Without RENDER, or with aui_app.system_cursors, the cursor font.
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -406,8 +411,9 @@ static const char *const ATOM_NAMES[A_COUNT] = {
     "XdndActionCopy", "text/uri-list", "RESOURCE_MANAGER", "WM_CLASS", "INCR", "_MOTIF_WM_HINTS", "_NET_WM_MOVERESIZE",
     "_NET_WM_STATE", "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_MAXIMIZED_VERT", "WM_CHANGE_STATE"};
 
-/* cursor font glyphs: the AUI_CURSOR_* shapes, then the corners the window edges need */
-enum { CUR_BOTTOM_LEFT = AUI_CURSOR_NWSE + 1, CUR_BOTTOM_RIGHT, CUR_COUNT };
+/* the AUI_CURSOR_* shapes, then the corners the window edges need; the cursor font's glyphs
+ * for them, used when the server has no RENDER extension (or with system cursors) */
+enum { CUR_BOTTOM_LEFT = AUI_CURSOR_COUNT, CUR_BOTTOM_RIGHT, CUR_COUNT };
 static const uint16_t CURSOR_GLYPHS[CUR_COUNT] = {
     68,  /* left_ptr */
     152, /* xterm */
@@ -417,6 +423,10 @@ static const uint16_t CURSOR_GLYPHS[CUR_COUNT] = {
     116, /* sb_v_double_arrow */
     136, /* top_right_corner (NESW) */
     134, /* top_left_corner (NWSE) */
+    34,  /* crosshair */
+    0,   /* X_cursor (not allowed) */
+    150, /* watch (progress) */
+    150, /* watch (wait) */
     12,  /* bottom_left_corner */
     14   /* bottom_right_corner */
 };
@@ -435,9 +445,15 @@ typedef struct x11 {
     int depth, min_kc, max_kc, ks_per_kc;
     uint32_t *keymap;
     uint32_t atom[A_COUNT];
-    uint32_t cursors[CUR_COUNT];
+    uint32_t cursors[CUR_COUNT];     /* cursor font cursors, made when first needed */
     int cursor;
     int edge_cursor;                 /* the pointer is on a window edge: its shape, else -1 */
+    /* RENDER: the UI's vector cursors as 32-bit ARGB cursors, for one size and theme */
+    int render, render_op, depth32;  /* RENDER usable, its major opcode; depth-32 pixmaps */
+    uint32_t argb32, gc32;           /* the ARGB32 picture format; a GC for depth-32 pixmaps */
+    uint32_t acur[AUI_CURSOR_COUNT], aanim[2][AUI_CURSOR_FRAMES];
+    int cur_dark, anim_idx;
+    double anim_next;                /* time of the next animation frame, 0: none */
     int caption_armed;               /* the last press was on the title bar, at: */
     uint32_t caption_time;           /* its server time */
     int caption_x, caption_y;
@@ -752,6 +768,7 @@ static int connect_display(x11 *x, const char *display) {
         for (i = 0; i < (int)nformats; i++, off += 8) {
             if (off + 8 > len) return -1;
             if (s[off] == 24) bpp24 = s[off + 1];
+            if (s[off] == 32 && s[off + 1] == 32) x->depth32 = 1; /* for ARGB cursors */
         }
         if (bpp24 != 32) {
             fprintf(stderr, "aui: no 32 bits per pixel format for depth 24\n");
@@ -794,14 +811,24 @@ static int connect_display(x11 *x, const char *display) {
 
 /* ------------------------------------------------------------------ window */
 
-static void set_cursor(x11 *x, int shape) {
-    const uint16_t *glyphs = CURSOR_GLYPHS;
+static void window_cursor(x11 *x, uint32_t cursor) {
+    uint8_t req[16];
+    memset(req, 0, sizeof req);
+    req[0] = 2; /* ChangeWindowAttributes */
+    w16(req + 2, 4);
+    w32(req + 4, x->win);
+    w32(req + 8, 0x4000); /* CWCursor */
+    w32(req + 12, cursor);
+    request(x, req, 16);
+}
+
+/* a cursor of the core cursor font, made when first needed */
+static uint32_t font_cursor(x11 *x, int shape) {
     uint8_t req[32];
-    if (shape < 0 || shape >= CUR_COUNT || shape == x->cursor) return;
     if (!x->font) {
         x->font = new_id(x);
         memset(req, 0, sizeof req);
-        req[0] = 45;
+        req[0] = 45; /* OpenFont */
         w16(req + 2, 3 + 2);
         w32(req + 4, x->font);
         w16(req + 8, 6);
@@ -811,26 +838,214 @@ static void set_cursor(x11 *x, int shape) {
     if (!x->cursors[shape]) {
         x->cursors[shape] = new_id(x);
         memset(req, 0, sizeof req);
-        req[0] = 94;
+        req[0] = 94; /* CreateGlyphCursor */
         w16(req + 2, 8);
         w32(req + 4, x->cursors[shape]);
         w32(req + 8, x->font);
         w32(req + 12, x->font);
-        w16(req + 16, glyphs[shape]);
-        w16(req + 18, glyphs[shape] + 1u);
+        w16(req + 16, CURSOR_GLYPHS[shape]);
+        w16(req + 18, CURSOR_GLYPHS[shape] + 1u);
         w16(req + 26, 0xFFFF); /* background white */
         w16(req + 28, 0xFFFF);
         w16(req + 30, 0xFFFF);
         request(x, req, 32);
     }
-    memset(req, 0, sizeof req);
-    req[0] = 2;
-    w16(req + 2, 4);
-    w32(req + 4, x->win);
-    w32(req + 8, 0x4000); /* CWCursor */
-    w32(req + 12, x->cursors[shape]);
-    request(x, req, 16);
+    return x->cursors[shape];
+}
+
+static int animated(int shape) { return shape == AUI_CURSOR_PROGRESS || shape == AUI_CURSOR_WAIT; }
+
+static uint32_t shape_cursor(x11 *x, int shape) {
+    uint32_t id = 0;
+    if (x->render) {
+        int s = shape == CUR_BOTTOM_LEFT ? AUI_CURSOR_NESW : shape == CUR_BOTTOM_RIGHT ? AUI_CURSOR_NWSE : shape;
+        id = animated(s) ? x->aanim[s - AUI_CURSOR_PROGRESS][x->anim_idx] : x->acur[s];
+    }
+    return id ? id : font_cursor(x, shape);
+}
+
+static void set_cursor(x11 *x, int shape) {
+    if (shape < 0 || shape >= CUR_COUNT || shape == x->cursor) return;
+    window_cursor(x, shape_cursor(x, shape));
     x->cursor = shape;
+    /* an animated cursor turns: one ChangeWindowAttributes every 50 ms, nothing else */
+    x->anim_next = x->render && animated(shape) ? aui_time() + 0.05 : 0;
+}
+
+/* RENDER 0.5 or later with an ARGB32 picture format (A 24, R 16, G 8, B 0, 8 bits each) and
+ * depth-32 pixmaps: then the cursors are the UI's own, 32-bit with smooth edges */
+static int render_init(x11 *x) {
+    uint8_t req[16];
+    const uint8_t *rep;
+    size_t len, i;
+    int op;
+    uint32_t n, fmt = 0;
+    if (!x->depth32) return 0;
+    memset(req, 0, sizeof req);
+    req[0] = 98; /* QueryExtension */
+    w16(req + 2, 4);
+    w16(req + 4, 6);
+    memcpy(req + 8, "RENDER", 6);
+    if (request(x, req, 16) || !(rep = wait_reply(x, &len))) return 0;
+    op = rep[8] ? rep[9] : 0;
+    consume(x, len);
+    if (!op) return 0;
+    memset(req, 0, sizeof req);
+    req[0] = (uint8_t)op;
+    req[1] = 0; /* RenderQueryVersion 0.11 */
+    w16(req + 2, 3);
+    w32(req + 8, 11);
+    if (request(x, req, 12) || !(rep = wait_reply(x, &len))) return 0;
+    n = r32(rep + 8) > 0 || r32(rep + 12) >= 5; /* CreateCursor came with 0.5 */
+    consume(x, len);
+    if (!n) return 0;
+    memset(req, 0, sizeof req);
+    req[0] = (uint8_t)op;
+    req[1] = 1; /* RenderQueryPictFormats */
+    w16(req + 2, 1);
+    if (request(x, req, 4) || !(rep = wait_reply(x, &len))) return 0;
+    n = r32(rep + 8);
+    for (i = 0; i < n && 32 + (i + 1) * 28 <= len && !fmt; i++) {
+        const uint8_t *f = rep + 32 + i * 28;
+        if (f[4] == 1 && f[5] == 32 && r16(f + 8) == 16 && r16(f + 10) == 0xFF && r16(f + 12) == 8 && r16(f + 14) == 0xFF &&
+            r16(f + 16) == 0 && r16(f + 18) == 0xFF && r16(f + 20) == 24 && r16(f + 22) == 0xFF)
+            fmt = r32(f);
+    }
+    consume(x, len);
+    if (!fmt) return 0;
+    x->render_op = op;
+    x->argb32 = fmt;
+    return 1;
+}
+
+/* one cursor frame: a depth-32 pixmap filled by PutImage with the premultiplied BGRA pixels
+ * (ARGB32 little-endian), a picture of it, RenderCreateCursor; the pixmap and picture go */
+static uint32_t argb_cursor(x11 *x, int shape, int size, int dark, float phase) {
+    uint8_t req[24], *px = malloc((size_t)size * (size_t)size * 4);
+    uint32_t pix = new_id(x), pic, cur, rows = (uint32_t)aui_x11_rows_per_request(x->max_req, size), y;
+    int hx, hy;
+    if (!px || !rows) {
+        free(px);
+        return 0;
+    }
+    aui_cursor_raster(shape, size, dark, phase, AUI_PIX_BGRA8, px, &hx, &hy);
+    memset(req, 0, sizeof req);
+    req[0] = 53; /* CreatePixmap */
+    req[1] = 32;
+    w16(req + 2, 4);
+    w32(req + 4, pix);
+    w32(req + 8, x->root);
+    w16(req + 12, (uint32_t)size);
+    w16(req + 14, (uint32_t)size);
+    request(x, req, 16);
+    if (!x->gc32) {
+        x->gc32 = new_id(x);
+        memset(req, 0, sizeof req);
+        req[0] = 55; /* CreateGC, for every depth-32 pixmap of this root */
+        w16(req + 2, 4);
+        w32(req + 4, x->gc32);
+        w32(req + 8, pix);
+        request(x, req, 16);
+    }
+    for (y = 0; y < (uint32_t)size; y += rows) {
+        uint32_t hh = AUI_MIN(rows, (uint32_t)size - y);
+        size_t need = 24 + (size_t)size * hh * 4;
+        if (need > x->out_cap) {
+            uint8_t *o = realloc(x->out, need);
+            if (!o) break;
+            x->out = o;
+            x->out_cap = need;
+        }
+        aui_x11_encode_put_image(x->out, x->out_cap, pix, x->gc32, size, (int)hh, 0, (int)y, 32);
+        memcpy(x->out + 24, px + (size_t)y * (size_t)size * 4, (size_t)size * hh * 4);
+        request(x, x->out, need);
+    }
+    free(px);
+    pic = new_id(x);
+    cur = new_id(x);
+    memset(req, 0, sizeof req);
+    req[0] = (uint8_t)x->render_op;
+    req[1] = 4; /* RenderCreatePicture */
+    w16(req + 2, 5);
+    w32(req + 4, pic);
+    w32(req + 8, pix);
+    w32(req + 12, x->argb32);
+    request(x, req, 20);
+    memset(req, 0, sizeof req);
+    req[0] = (uint8_t)x->render_op;
+    req[1] = 27; /* RenderCreateCursor */
+    w16(req + 2, 4);
+    w32(req + 4, cur);
+    w32(req + 8, pic);
+    w16(req + 12, (uint32_t)hx);
+    w16(req + 14, (uint32_t)hy);
+    request(x, req, 16);
+    memset(req, 0, sizeof req);
+    req[0] = (uint8_t)x->render_op;
+    req[1] = 7; /* RenderFreePicture */
+    w16(req + 2, 2);
+    w32(req + 4, pic);
+    request(x, req, 8);
+    req[0] = 54; /* FreePixmap */
+    req[1] = 0;
+    w32(req + 4, pix);
+    request(x, req, 8);
+    return cur;
+}
+
+static void free_cursor_ids(x11 *x, uint32_t *ids, int n) {
+    uint8_t req[8];
+    int i;
+    for (i = 0; i < n; i++)
+        if (ids[i]) {
+            memset(req, 0, sizeof req);
+            req[0] = 95; /* FreeCursor: a window still showing it keeps it alive */
+            w16(req + 2, 2);
+            w32(req + 4, ids[i]);
+            request(x, req, 8);
+            ids[i] = 0;
+        }
+}
+
+/* every shape and frame for the scale and theme, uploaded once; the window's cursor switched
+ * to the new set before the old one is freed */
+static void build_cursors(x11 *x) {
+    uint32_t old[AUI_CURSOR_COUNT + 2 * AUI_CURSOR_FRAMES];
+    int size = aui_cursor_size(x->scale), dark = aui_theme_get(x->ctx)->dark, c, f, shape = x->cursor, failed = 0;
+    if (!x->render) {
+        if (getenv("AUI_CURSOR_DEBUG")) fprintf(stderr, "aui: no RENDER ARGB cursors: the cursor font\n");
+        return;
+    }
+    memcpy(old, x->acur, sizeof x->acur);
+    memcpy(old + AUI_CURSOR_COUNT, x->aanim, sizeof x->aanim);
+    for (c = 0; c < AUI_CURSOR_COUNT; c++) {
+        x->acur[c] = animated(c) ? 0 : argb_cursor(x, c, size, dark, 0);
+        failed += !animated(c) && !x->acur[c];
+    }
+    for (c = 0; c < 2; c++)
+        for (f = 0; f < AUI_CURSOR_FRAMES; f++) {
+            x->aanim[c][f] = argb_cursor(x, AUI_CURSOR_PROGRESS + c, size, dark, (float)f / AUI_CURSOR_FRAMES);
+            failed += !x->aanim[c][f];
+        }
+    x->cur_dark = dark;
+    if (getenv("AUI_CURSOR_DEBUG"))
+        fprintf(stderr, "aui: %d vector cursors built at %d px (%s) through RENDER, %d failed\n",
+                AUI_CURSOR_COUNT - 2 + 2 * AUI_CURSOR_FRAMES, size, dark ? "dark" : "light", failed);
+    if (shape >= 0) {
+        x->cursor = -1;
+        set_cursor(x, shape);
+    }
+    free_cursor_ids(x, old, AUI_CURSOR_COUNT + 2 * AUI_CURSOR_FRAMES);
+}
+
+/* the next frame of an animated cursor, when its time has come */
+static void anim_step(x11 *x) {
+    double now = aui_time();
+    if (!x->anim_next || now < x->anim_next) return;
+    x->anim_idx = (x->anim_idx + 1) & (AUI_CURSOR_FRAMES - 1);
+    window_cursor(x, shape_cursor(x, x->cursor));
+    x->anim_next += 0.05;
+    if (x->anim_next < now) x->anim_next = now + 0.05; /* late: no burst to catch up */
 }
 
 static int create_window(x11 *x, const char *title, int w, int h, int decorated) {
@@ -948,6 +1163,7 @@ static void frame(x11 *x) {
     } else if (n) {
         present(x, rects, n);
     }
+    if (x->render && aui_theme_get(x->ctx)->dark != x->cur_dark) build_cursors(x); /* cursors follow the theme */
     set_cursor(x, x->edge_cursor >= 0 ? x->edge_cursor : aui_cursor(x->ctx));
     x->frames++;
     window_action(x, aui_ctx_take_window_action(x->ctx));
@@ -1379,12 +1595,21 @@ int aui_run(aui_ctx *ctx, const aui_app *app) {
     ctx->plat = x;
     ctx->clip_set = clip_set;
     ctx->clip_get = clip_get;
+    /* the UI's vector cursors when the server speaks RENDER, else the cursor font */
+    x->render = !app->system_cursors && render_init(x);
+    build_cursors(x);
     x->need_frame = 1;
     while (!x->quit) {
         double wait = aui_next_frame(ctx);
-        /* no sleeping on the socket while queued events wait */
-        int timeout = x->need_frame || x->evq_n ? 0 : wait < 0 ? -1 : (int)(wait * 1000.0 + 0.999);
-        int r = fill(x, timeout);
+        /* no sleeping on the socket while queued events wait; an animated cursor wakes the
+         * loop every 50 ms for its next frame, a static window not at all */
+        int timeout = x->need_frame || x->evq_n ? 0 : wait < 0 ? -1 : (int)(wait * 1000.0 + 0.999), r;
+        if (x->anim_next) {
+            int at = (int)((x->anim_next - aui_time()) * 1000.0 + 0.999);
+            at = at < 0 ? 0 : at;
+            if (timeout < 0 || at < timeout) timeout = at;
+        }
+        r = fill(x, timeout);
         if (r < 0) { /* the server went away */
             rc = 1;
             break;
@@ -1396,6 +1621,7 @@ int aui_run(aui_ctx *ctx, const aui_app *app) {
             x->need_frame = 0;
             frame(x);
         }
+        anim_step(x);
     }
 done:
     ctx->clip_set = NULL;

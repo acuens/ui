@@ -9,6 +9,10 @@
  * without a title and without the three buttons, and the view fills all of it: the native
  * rounded corners, shadow and edge resizing remain, the UI draws the title bar, and a press
  * on it (aui_window_hit) starts the system's window drag; a double click zooms.
+ *
+ * Cursors are the UI's vector cursors, rasterized at the backing scale into NSBitmapImageRep
+ * images and made NSCursor objects; an NSTimer turns progress and wait through their 16
+ * frames. aui_app.system_cursors keeps the system's cursors.
  */
 #import <Cocoa/Cocoa.h>
 
@@ -158,7 +162,63 @@ static NSWindow *g_window;
 static uint8_t *g_fb;
 static int g_w, g_h, g_frames, g_closing, g_dark = -1, g_cursor = -1;
 static float g_scale = 1.0f;
-static NSTimer *g_timer;
+static NSTimer *g_timer, *g_anim_timer;
+/* the UI's vector cursors as NSCursors, for one scale and theme */
+static NSCursor *g_cur[AUI_CURSOR_COUNT], *g_anim[2][AUI_CURSOR_FRAMES];
+static int g_cur_size, g_cur_dark = -1, g_anim_idx;
+
+/* one frame: the UI's rasterizer draws premultiplied RGBA, what an NSBitmapImageRep holds by
+ * default; the image's size in points makes it sharp on the window's backing scale */
+static NSCursor *make_cursor(int c, int size, int dark, float phase) {
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+                                                                    pixelsWide:size
+                                                                    pixelsHigh:size
+                                                                 bitsPerSample:8
+                                                               samplesPerPixel:4
+                                                                      hasAlpha:YES
+                                                                      isPlanar:NO
+                                                                colorSpaceName:NSDeviceRGBColorSpace
+                                                                   bytesPerRow:size * 4
+                                                                  bitsPerPixel:32];
+    NSImage *img;
+    int hx = 0, hy = 0;
+    if (!rep || ![rep bitmapData]) return nil;
+    aui_cursor_raster(c, size, dark, phase, AUI_PIX_RGBA8, [rep bitmapData], &hx, &hy);
+    img = [[NSImage alloc] initWithSize:NSMakeSize(size / g_scale, size / g_scale)];
+    [img addRepresentation:rep];
+    return [[NSCursor alloc] initWithImage:img hotSpot:NSMakePoint(hx / g_scale, hy / g_scale)];
+}
+
+/* the whole set again when the scale or the theme changed */
+static void build_cursors(void) {
+    int size = aui_cursor_size(g_scale), dark = aui_theme_get(g_ctx)->dark, c, f;
+    if (g_app->system_cursors || (size == g_cur_size && dark == g_cur_dark)) return;
+    for (c = 0; c < AUI_CURSOR_COUNT; c++)
+        g_cur[c] = c == AUI_CURSOR_PROGRESS || c == AUI_CURSOR_WAIT ? nil : make_cursor(c, size, dark, 0);
+    for (c = 0; c < 2; c++)
+        for (f = 0; f < AUI_CURSOR_FRAMES; f++)
+            g_anim[c][f] = make_cursor(AUI_CURSOR_PROGRESS + c, size, dark, (float)f / AUI_CURSOR_FRAMES);
+    g_cur_size = size;
+    g_cur_dark = dark;
+    g_cursor = -1; /* set again from the new set */
+}
+
+static NSCursor *cursor_for(int c) {
+    if (!g_app->system_cursors && c >= 0 && c < AUI_CURSOR_COUNT) {
+        NSCursor *k = c == AUI_CURSOR_PROGRESS ? g_anim[0][g_anim_idx] : c == AUI_CURSOR_WAIT ? g_anim[1][g_anim_idx] : g_cur[c];
+        if (k) return k;
+    }
+    switch (c) {
+    case AUI_CURSOR_IBEAM: return [NSCursor IBeamCursor];
+    case AUI_CURSOR_HRESIZE: return [NSCursor resizeLeftRightCursor];
+    case AUI_CURSOR_HAND: return [NSCursor pointingHandCursor];
+    case AUI_CURSOR_MOVE: return [NSCursor closedHandCursor];
+    case AUI_CURSOR_VRESIZE: return [NSCursor resizeUpDownCursor];
+    case AUI_CURSOR_CROSSHAIR: return [NSCursor crosshairCursor];
+    case AUI_CURSOR_NOT_ALLOWED: return [NSCursor operationNotAllowedCursor];
+    default: return [NSCursor arrowCursor];
+    }
+}
 
 static void clip_set(void *p, const char *utf8) {
     (void)p;
@@ -279,6 +339,28 @@ static int map_key(NSEvent *e) {
     [self frameNow];
 }
 
+/* an animated cursor turns on its own 50 ms timer, which only sets the next frame's cursor:
+ * no frame is drawn; any other cursor stops it */
+- (void)animate {
+    int on = !g_app->system_cursors && (g_cursor == AUI_CURSOR_PROGRESS || g_cursor == AUI_CURSOR_WAIT);
+    if (on && !g_anim_timer) {
+        g_anim_timer = [NSTimer scheduledTimerWithTimeInterval:0.05
+                                                        target:self
+                                                      selector:@selector(animTick:)
+                                                      userInfo:nil
+                                                       repeats:YES];
+    } else if (!on && g_anim_timer) {
+        [g_anim_timer invalidate];
+        g_anim_timer = nil;
+    }
+}
+
+- (void)animTick:(NSTimer *)t {
+    (void)t;
+    g_anim_idx = (g_anim_idx + 1) & (AUI_CURSOR_FRAMES - 1);
+    if (g_ctx->mouse_inside) [cursor_for(g_cursor) set];
+}
+
 - (void)frameNow {
     aui_target t;
     aui_irect rects[AUI_MAX_DIRTY];
@@ -303,16 +385,11 @@ static int map_key(NSEvent *e) {
         g_dark = aui_theme_get(g_ctx)->dark;
         [g_window setAppearance:[NSAppearance appearanceNamed:g_dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua]];
     }
+    build_cursors(); /* nothing to do unless the scale or the theme changed */
     if (aui_cursor(g_ctx) != g_cursor) {
         g_cursor = aui_cursor(g_ctx);
-        switch (g_cursor) {
-        case AUI_CURSOR_IBEAM: [[NSCursor IBeamCursor] set]; break;
-        case AUI_CURSOR_HRESIZE: [[NSCursor resizeLeftRightCursor] set]; break;
-        case AUI_CURSOR_HAND: [[NSCursor pointingHandCursor] set]; break;
-        case AUI_CURSOR_MOVE: [[NSCursor closedHandCursor] set]; break;
-        case AUI_CURSOR_VRESIZE: [[NSCursor resizeUpDownCursor] set]; break;
-        default: [[NSCursor arrowCursor] set]; break; /* the window's own edges show their cursors */
-        }
+        [cursor_for(g_cursor) set]; /* the window's own edges keep the system's resize cursors */
+        [self animate];
     }
     if (aui_ime_rect(g_ctx, NULL)) [[self inputContext] invalidateCharacterCoordinates];
     switch (aui_ctx_take_window_action(g_ctx)) { /* the UI's own title bar buttons */
@@ -510,6 +587,8 @@ static NSString *plain(id s) { return [s isKindOfClass:[NSAttributedString class
     g_closing = 1;
     [g_timer invalidate];
     g_timer = nil;
+    [g_anim_timer invalidate];
+    g_anim_timer = nil;
     [NSApp stop:nil];
     /* stop: takes effect after the next event */
     [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
@@ -584,6 +663,17 @@ int aui_run(aui_ctx *ctx, const aui_app *app) {
         [NSApp run];
         [g_timer invalidate];
         g_timer = nil;
+        [g_anim_timer invalidate];
+        g_anim_timer = nil;
+        {
+            int c, f;
+            for (c = 0; c < AUI_CURSOR_COUNT; c++) g_cur[c] = nil;
+            for (c = 0; c < 2; c++)
+                for (f = 0; f < AUI_CURSOR_FRAMES; f++) g_anim[c][f] = nil;
+            g_cur_size = 0;
+            g_cur_dark = -1;
+            g_cursor = -1;
+        }
         ctx->plat = NULL;
         ctx->clip_set = NULL;
         ctx->clip_get = NULL;

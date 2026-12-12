@@ -1,18 +1,20 @@
 /*
  * aui_demo.c - interactive demo, headless snapshots, benchmark and self-test of Acuens UI.
  *
- *   aui_demo                    the window: overview and table / typography / image viewport,
+ *   aui_demo                    the window: overview and table / typography / image viewport /
+ *                               icons and cursors,
  *                               drawn whole by the UI: border, title bar and its buttons too
  *   aui_demo --snapshot DIR     renders demo-light.png, demo-dark.png, demo-type.png,
- *                               demo-image.png, demo-menu.png (the table's context menu) and
- *                               demo-tooltip.png (a title bar button's tooltip)
+ *                               demo-image.png, demo-menu.png (the table's context menu),
+ *                               demo-tooltip.png (a title bar button's tooltip) and
+ *                               demo-icons.png (the built-in icons and the vector cursors)
  *                               (1280 x 800 logical at --scale, default 1.5)
  *   aui_demo --bench            timings: 100,000-row table frame, dirty refresh, glyphs,
  *                               SIMD against the scalar reference
  *   aui_demo --selftest         built-in checks, exit status 0 on success
  *
  * Options: --font FILE, --mono FILE (explicit fonts), --scale S, --frames N (close the
- * window after N frames), --tab 0|1|2, --dark, --version.
+ * window after N frames), --tab 0|1|2|3, --dark, --version.
  */
 #include "acuens_ui.h"
 
@@ -402,7 +404,7 @@ static void fmt_int(char *b, size_t n, long v) { /* 100000 -> 100,000 */
  * buttons, then minimize, maximize and close; everything that is not a button moves the
  * window, and a double click on it maximizes */
 static void topbar(aui_ctx *ctx, aui_rect bar) {
-    static const char *tabs[] = {"总览与表格", "自研字体排版", "图像视口"};
+    static const char *tabs[] = {"总览与表格", "自研字体排版", "图像视口", "图标与指针"};
     const aui_theme *t = aui_theme_get(ctx);
     aui_rect r = bar, b;
     aui_stats st;
@@ -421,9 +423,9 @@ static void topbar(aui_ctx *ctx, aui_rect bar) {
     aui_text_box(ctx, b, "Acuens", 17, t->ink, 0);
     b = aui_cut_left(&r, aui_text_width(ctx, "/ ui", -1, 17, 0) + 22);
     aui_text_box(ctx, b, "/ ui", 17, t->accent, 0);
-    w = aui_tabs_width(ctx, tabs, 3);
+    w = aui_tabs_width(ctx, tabs, 4);
     b = aui_cut_left(&r, w);
-    aui_tabs(ctx, b, tabs, 3, &D.tab);
+    aui_tabs(ctx, b, tabs, 4, &D.tab);
     b = aui_cut_right(&r, 32);
     if (aui_icon_button(ctx, b, D.dark ? AUI_ICON_SUN : AUI_ICON_MOON, "theme", AUI_BTN_SUBTLE, 0, 0)) {
         D.dark = !D.dark;
@@ -545,7 +547,7 @@ static void tab_overview(aui_ctx *ctx, aui_rect r) {
     aui_draw_rect(ctx, b, 8, t->tag, t->line_soft, 1);
     {
         aui_rect ic = aui_cut_left(&b, 36);
-        aui_icon(ctx, D.dropped[0] ? AUI_ICON_FILE : AUI_ICON_FOLDER, aui_inset(ic, 10, 9), D.dropped[0] ? t->accent : t->muted, 1.5f);
+        aui_icon(ctx, D.dropped[0] ? AUI_ICON_FILE : AUI_ICON_FOLDER, aui_inset(ic, 10, 9), D.dropped[0] ? t->accent : t->muted, 0);
         aui_text_box(ctx, aui_inset(b, 0, 0), D.status[0] ? D.status : D.dropped[0] ? D.dropped : "把文件拖到窗口里：文件名会显示在这里（WM_DROPFILES / XDND / NSDraggingDestination）",
                      12, D.dropped[0] || D.status[0] ? t->ink2 : t->muted, AUI_TEXT_ELLIPSIS);
     }
@@ -696,6 +698,133 @@ static void tab_image(aui_ctx *ctx, aui_rect r) {
     aui_imageview(ctx, r, &D.view, D.img, D.nimg);
 }
 
+/* cursor previews: the vector cursors as images for the window's scale and theme, at twice
+ * their size; PROGRESS and WAIT as four phases at 1.25 times */
+#define PREVIEWS (AUI_CURSOR_COUNT + 6)
+#define PREVIEW_MAX 128
+static uint8_t *prev_px; /* PREVIEWS images of prev_size squared, allocated (a static array would
+                          * be written into the program file by some linkers) */
+static aui_image prev_img[PREVIEWS];
+static int prev_size, prev_dark = -1;
+static uint32_t prev_gen;
+
+static void make_previews(int size, int dark) {
+    int i, k, n = 0, p, small = size * 5 / 8;
+    uint8_t *buf = realloc(prev_px, (size_t)PREVIEWS * (size_t)size * (size_t)size * 4);
+    if (!buf) return;
+    prev_px = buf;
+    prev_gen += 64;
+    for (i = 0; i < AUI_CURSOR_COUNT; i++) {
+        int frames = i == AUI_CURSOR_PROGRESS || i == AUI_CURSOR_WAIT ? 4 : 1, sz = frames > 1 ? small : size;
+        for (k = 0; k < frames; k++, n++) {
+            uint8_t *px = prev_px + (size_t)n * (size_t)size * (size_t)size * 4;
+            int hx, hy;
+            aui_cursor_raster(i, sz, dark, (float)k / 4.0f, AUI_PIX_RGBA8, px, &hx, &hy);
+            for (p = 0; p < sz * sz; p++) { /* premultiplied to straight alpha, for aui_draw_image */
+                uint8_t *q = px + p * 4;
+                unsigned a = q[3], c;
+                if (a && a < 255)
+                    for (c = 0; c < 3; c++) {
+                        unsigned v = (q[c] * 255u + a / 2) / a;
+                        q[c] = (uint8_t)(v > 255 ? 255 : v);
+                    }
+            }
+            prev_img[n].pixels = px;
+            prev_img[n].w = prev_img[n].h = sz;
+            prev_img[n].stride = sz * 4;
+            prev_img[n].gen = prev_gen + (uint32_t)n;
+        }
+    }
+    prev_size = size;
+    prev_dark = dark;
+}
+
+/* the built-in icons, and the vector cursors to try: hovering a card shows its cursor */
+static void tab_icons(aui_ctx *ctx, aui_rect r) {
+    static const char *names[AUI_CURSOR_COUNT] = {"ARROW 箭头", "IBEAM 文本", "HRESIZE 左右缩放", "HAND 手指", "MOVE 移动",
+                                                  "VRESIZE 上下缩放", "NESW 斜向缩放", "NWSE 斜向缩放", "CROSSHAIR 准星",
+                                                  "NOT_ALLOWED 禁止", "PROGRESS 后台忙", "WAIT 等待"};
+    const aui_theme *t = aui_theme_get(ctx);
+    float s = aui_scale(ctx), img, cw, ch;
+    aui_rect top, c, cell, b;
+    int i, k, n = 0, cols, rows, size = (int)(56.0f * s + 0.5f);
+    char buf[64];
+    if (size > PREVIEW_MAX) size = PREVIEW_MAX;
+    /* the icons: 72 x 58 cells, the name under each, the enum name in a tooltip */
+    cols = (int)((r.w - 32) / 76);
+    if (cols < 1) cols = 1;
+    rows = (AUI_ICON_COUNT + cols - 1) / cols;
+    top = aui_cut_top(&r, 54 + (float)rows * 62);
+    aui_cut_top(&r, 12);
+    card(ctx, top);
+    c = aui_inset(top, 16, 12);
+    aui_text_box(ctx, aui_cut_top(&c, 24), "内置 SVG 图标：61 枚，24 × 24 光学网格，由纯 C99 路径引擎展平为 PATH 指令（悬停查看名称）", 12, t->muted,
+                 AUI_TEXT_ELLIPSIS);
+    aui_cut_top(&c, 6);
+    for (i = 0; i < AUI_ICON_COUNT; i++) {
+        const char *nm = aui_icon_name(i);
+        int j;
+        cell.x = c.x + (float)(i % cols) * 76;
+        cell.y = c.y + (float)(i / cols) * 62;
+        cell.w = 72;
+        cell.h = 58;
+        if (aui_mouse_in(ctx, cell)) aui_draw_rect(ctx, cell, 6, t->hover, 0, 0);
+        b.x = cell.x + (cell.w - 22) * 0.5f;
+        b.y = cell.y + 8;
+        b.w = b.h = 22;
+        aui_icon(ctx, i, b, t->ink, 0);
+        b.x = cell.x + 2;
+        b.y = cell.y + 35;
+        b.w = cell.w - 4;
+        b.h = 18;
+        aui_text_box(ctx, b, nm, 10, t->muted, AUI_TEXT_CENTER | AUI_TEXT_MONO | AUI_TEXT_ELLIPSIS);
+        snprintf(buf, sizeof buf, "AUI_ICON_");
+        for (j = 0; nm[j] && j < 40; j++) buf[9 + j] = nm[j] == '-' ? '_' : (char)(nm[j] >= 'a' && nm[j] <= 'z' ? nm[j] - 32 : nm[j]);
+        buf[9 + j] = 0;
+        aui_tooltip(ctx, cell, buf);
+    }
+    /* the cursors: six cards a row; the card under the pointer asks for its cursor */
+    card(ctx, r);
+    c = aui_inset(r, 16, 12);
+    aui_text_box(ctx, aui_cut_top(&c, 24),
+                 "全矢量硬件指针：12 种，悬停卡片即可体验；PROGRESS / WAIT 为 16 帧矢量动画，每 50 ms 只切换硬件光标，不重绘界面", 12, t->muted,
+                 AUI_TEXT_ELLIPSIS);
+    aui_cut_top(&c, 6);
+    if (prev_size != size || prev_dark != t->dark) make_previews(size, t->dark);
+    if (!prev_px) return;
+    cw = (c.w - 5 * 12) / 6;
+    ch = (c.h - 12) / 2;
+    for (i = 0; i < AUI_CURSOR_COUNT; i++) {
+        int frames = i == AUI_CURSOR_PROGRESS || i == AUI_CURSOR_WAIT ? 4 : 1, hover;
+        float x0;
+        cell.x = c.x + (float)(i % 6) * (cw + 12);
+        cell.y = c.y + (float)(i / 6) * (ch + 12);
+        cell.w = cw;
+        cell.h = ch;
+        hover = aui_mouse_in(ctx, cell);
+        if (hover) aui_set_cursor(ctx, i);
+        aui_draw_rect(ctx, cell, 8, hover ? t->hover : t->canvas, hover ? t->line : t->line_soft, 1);
+        b = aui_inset(cell, 12, 8);
+        aui_text_box(ctx, aui_cut_top(&b, 20), names[i], 12, t->ink2, AUI_TEXT_ELLIPSIS);
+        img = (float)prev_img[n].w / s; /* one image pixel a screen pixel */
+        x0 = cell.x + (cell.w - ((float)frames * (img + 6) - 6)) * 0.5f;
+        for (k = 0; k < frames; k++, n++) {
+            aui_rect dst, src;
+            dst.x = x0 + (float)k * (img + 6);
+            dst.y = cell.y + 30 + (ch - 30 - 22 - img) * 0.5f;
+            dst.w = dst.h = img;
+            src.x = src.y = 0;
+            src.w = src.h = (float)prev_img[n].w;
+            aui_draw_image(ctx, dst, src, &prev_img[n], AUI_FILTER_NEAREST, 0, 0xFFFFFFFFu, 0);
+        }
+        b = cell;
+        b.y = cell.y + ch - 26;
+        b.h = 20;
+        aui_text_box(ctx, b, frames > 1 ? "16 帧 · 0.8 秒一圈" : hover ? "当前指针" : "悬停体验", 11, hover ? t->accent : t->muted,
+                     AUI_TEXT_CENTER);
+    }
+}
+
 static void frame(aui_ctx *ctx, void *user) {
     const aui_theme *t = aui_theme_get(ctx);
     aui_vec2 size = aui_size(ctx);
@@ -723,7 +852,8 @@ static void frame(aui_ctx *ctx, void *user) {
     all = aui_inset(all, 16, 14);
     if (D.tab == 0) tab_overview(ctx, all);
     else if (D.tab == 1) tab_type(ctx, all);
-    else tab_image(ctx, all);
+    else if (D.tab == 2) tab_image(ctx, all);
+    else tab_icons(ctx, all);
     topbar(ctx, bar);
 }
 
@@ -1002,8 +1132,8 @@ static void show_tooltip(aui_ctx *ctx, offscreen *o, float scale) {
 
 static int snapshot(aui_ctx *ctx, const char *dir, float scale) {
     static const char *names[] = {"demo-light.png", "demo-dark.png", "demo-type.png", "demo-image.png", "demo-menu.png",
-                                  "demo-tooltip.png"};
-    static const int tabs[] = {0, 0, 1, 2, 0, 0}, darks[] = {0, 1, 0, 1, 0, 0};
+                                  "demo-tooltip.png", "demo-icons.png"};
+    static const int tabs[] = {0, 0, 1, 2, 0, 0, 3}, darks[] = {0, 1, 0, 1, 0, 0, 0};
     offscreen o;
     int i, w = (int)(1280 * scale + 0.5f), h = (int)(800 * scale + 0.5f);
     if (aui_make_dir(dir)) {
@@ -1017,7 +1147,7 @@ static int snapshot(aui_ctx *ctx, const char *dir, float scale) {
     D.table.sort_desc = D.sort_desc = 1;
     resort();
     snap_clock = aui_time();
-    for (i = 0; i < 6; i++) {
+    for (i = 0; i < 7; i++) {
         char path[1024];
         size_t len = 0;
         uint8_t *png;
@@ -1025,6 +1155,7 @@ static int snapshot(aui_ctx *ctx, const char *dir, float scale) {
         render_frame(ctx, &o, scale);
         if (i == 4) open_menu(ctx, &o, scale);
         if (i == 5) show_tooltip(ctx, &o, scale);
+        if (i == 6) aui_in_mouse_leave(ctx); /* the icons and cursors, nothing hovered */
         render_frame(ctx, &o, scale); /* settled: second frame of the same state */
         png = png_encode(o.px, w, h, w * 4, &len);
         snprintf(path, sizeof path, "%s/%s", dir, names[i]);
@@ -1297,12 +1428,12 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--mono") && i + 1 < argc) mono = argv[++i];
         else if (!strcmp(argv[i], "--scale") && i + 1 < argc) scale = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--frames") && i + 1 < argc) frames = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--tab") && i + 1 < argc) D.tab = atoi(argv[++i]) % 3;
+        else if (!strcmp(argv[i], "--tab") && i + 1 < argc) D.tab = atoi(argv[++i]) % 4;
         else if (!strcmp(argv[i], "--dark")) D.dark = 1;
         else if (!strcmp(argv[i], "--version")) { printf("aui_demo %s\n", AUI_VERSION); return 0; }
         else {
             fprintf(stderr, "usage: aui_demo [--snapshot DIR | --bench | --selftest] [--font FILE] [--mono FILE] [--scale S]"
-                            " [--frames N] [--tab 0|1|2] [--dark]\n");
+                            " [--frames N] [--tab 0|1|2|3] [--dark]\n");
             return 2;
         }
     }
@@ -1336,6 +1467,7 @@ int main(int argc, char **argv) {
     }
     aui_image_mips_free(D.img, D.nimg);
     free(D.img_px);
+    free(prev_px);
     free(D.p);
     free(D.order);
     free(D.vis);

@@ -13,7 +13,13 @@
  *   modality), tooltips (hover delay with one wake-up and none once shown, warm hover,
  *   hidden by a press, a menu, focus loss or leaving, kept inside the window, the hint after a
  *   tab), the window frame's hit regions, border and buttons, focus traversal, atlas
- *   eviction; on Linux, X11 wire encoding.
+ *   eviction; the SVG path engine (every command, absolute and relative, compact numbers
+ *   and arc flags, reflected controls, closing, a dot, a circle's area within 2 %, cubics
+ *   flattened within 0.1 pixel, 400 malformed, huge, truncated and very long paths) and
+ *   atan2; the 61 icons (all drawn, inside their margin, named); the 12 vector cursors at
+ *   1x, 1.5x and 2x in both themes (hotspot, opaque body and contrasting outline, clear
+ *   background, premultiplied, BGRA = RGBA) and the 16 frames of progress and wait (each
+ *   different, the loop closing as smoothly as it runs); on Linux, X11 wire encoding.
  *
  *   test_core [--fuzz N]     N malformed vectors per seed font (default 400)
  */
@@ -1576,6 +1582,276 @@ static void test_tooltip(aui_ctx *ctx) {
     CHECK(!ctx->tip_visible && !ctx->tip_id, "the pointer out of the window: hidden");
 }
 
+/* ------------------------------------------------------------------ SVG paths, icons, cursors */
+
+/* the points of d emitted at scale k (path units to pixels); -1 when no path came out */
+static int svg_points(const char *d, float k, aui_vec2 *out, int cap) {
+    aui_cmd_list cl;
+    int n = -1, i;
+    aui_cmd_init(&cl);
+    aui_svg_emit(&cl, d, 0, 0, k, 1, 0x000000FFu, AUI_PATH_STROKE);
+    if (cl.count == 1) {
+        n = (int)cl.cmds[0].u.path.pts_len;
+        for (i = 0; i < n && i < cap; i++) out[i] = cl.pts[cl.cmds[0].u.path.pts_off + (uint32_t)i];
+    }
+    aui_cmd_free(&cl);
+    return n;
+}
+
+static int near2(aui_vec2 p, float x, float y, float tol) { return aui_absf(p.x - x) <= tol && aui_absf(p.y - y) <= tol; }
+
+/* coverage of d filled at scale k on a w x h target, in pixels */
+static float svg_area(const char *d, float k, int w, int h) {
+    aui_cmd_list cl;
+    uint8_t *px = calloc((size_t)w * (size_t)h, 4);
+    aui_target t;
+    aui_irect all;
+    float sum = 0;
+    int i;
+    aui_cmd_init(&cl);
+    aui_svg_emit(&cl, d, 0, 0, k, 0, 0x000000FFu, AUI_PATH_FILL);
+    t.pixels = px;
+    t.w = w;
+    t.h = h;
+    t.stride = w * 4;
+    t.format = AUI_PIX_RGBA8;
+    all.x = all.y = 0;
+    all.w = w;
+    all.h = h;
+    aui_raster(&t, &cl, NULL, all);
+    for (i = 0; i < w * h; i++) sum += (float)px[(size_t)i * 4 + 3] / 255.0f;
+    aui_cmd_free(&cl);
+    free(px);
+    return sum;
+}
+
+static void test_svg(void) {
+    aui_vec2 p[4096];
+    int n, i, bad = 0, worst = 0;
+    float dmax = 0;
+    /* atan2 by quadrant */
+    CHECK(aui_absf(aui_atan2f(1, 1) - AUI_PI / 4) < 1e-5f && aui_absf(aui_atan2f(1, -1) - 3 * AUI_PI / 4) < 1e-5f &&
+              aui_absf(aui_atan2f(-1, -1) + 3 * AUI_PI / 4) < 1e-5f && aui_absf(aui_atan2f(0, -1) - AUI_PI) < 1e-5f &&
+              aui_absf(aui_atan2f(-2, 0) + AUI_PI / 2) < 1e-5f && aui_atan2f(0, 0) == 0,
+          "atan2 in every quadrant");
+    for (i = 0; i < 1000; i++) { /* the angle back through sin and cos */
+        float y = rndf(-50, 50), x = rndf(-50, 50), r = aui_sqrtf(x * x + y * y), a = aui_atan2f(y, x);
+        if (r > 0.01f) dmax = AUI_MAX(dmax, AUI_MAX(aui_absf(r * aui_cosf(a) - x), aui_absf(r * aui_sinf(a) - y)));
+    }
+    CHECK(dmax < 2e-3f, "atan2 agrees with sin and cos (%.6f)", (double)dmax);
+    /* moveto with implicit linetos, absolute and relative; H V; compact numbers */
+    n = svg_points("M1 2 3 4", 1, p, 64);
+    CHECK(n == 2 && near2(p[0], 1, 2, 0) && near2(p[1], 3, 4, 0), "M with an implicit L");
+    n = svg_points("m1 2 3 4 1 1", 1, p, 64);
+    CHECK(n == 3 && near2(p[1], 4, 6, 0) && near2(p[2], 5, 7, 0), "m with implicit l, relative");
+    n = svg_points("M10-5L.5.5l1e1-2E0", 1, p, 64);
+    CHECK(n == 3 && near2(p[0], 10, -5, 0) && near2(p[1], 0.5f, 0.5f, 0) && near2(p[2], 10.5f, -1.5f, 1e-5f),
+          "compact numbers: 10-5, .5.5, 1e1, -2E0");
+    n = svg_points("M0 0H5V6h-1v-2L0 0", 1, p, 64);
+    CHECK(n == 6 && near2(p[1], 5, 0, 0) && near2(p[2], 5, 6, 0) && near2(p[3], 4, 6, 0) && near2(p[4], 4, 4, 0), "H V h v");
+    /* Z closes explicitly, and drawing after it starts from the subpath's start */
+    n = svg_points("M1 1h4v4zl2 0", 1, p, 64);
+    CHECK(n == 7 && near2(p[3], 1, 1, 0) && p[4].x >= AUI_PATH_MOVE && near2(p[5], 1, 1, 0) && near2(p[6], 3, 1, 0),
+          "Z closes, the next line starts at the subpath's start");
+    n = svg_points("M1 1M2 2L3 3", 1, p, 64);
+    CHECK(n == 2 && near2(p[0], 2, 2, 0), "a lone moveto draws nothing");
+    n = svg_points("L5 5", 1, p, 64);
+    CHECK(n < 0, "path data must begin with a moveto");
+    /* arc flags written as single digits: rx 2, ry 2, rot 0, large 0, sweep 1, to (4, 0) */
+    n = svg_points("M0 0a2 2 0 014 0", 1, p, 4096);
+    CHECK(n > 4 && near2(p[n - 1], 4, 0, 1e-4f), "compact arc flags: a2 2 0 014 0 ends at (4, 0)");
+    for (i = 0, dmax = 0, worst = 0; i < n; i++) {
+        float dx = p[i].x - 2, dy = p[i].y;
+        dmax = AUI_MAX(dmax, aui_absf(aui_sqrtf(dx * dx + dy * dy) - 2));
+        worst |= p[i].y > 1e-3f; /* sweep 1 in y-down coordinates: over the top, y <= 0 */
+    }
+    CHECK(dmax < 1e-3f && !worst, "the arc is the upper half of the circle (2, 0) r 2 (off by %.5f)", (double)dmax);
+    n = svg_points("M0 0A2 2 0 0 0 4 0", 1, p, 4096);
+    CHECK(n > 4 && p[n / 2].y > 1.9f, "sweep 0 goes under (%.2f)", (double)p[n / 2].y);
+    n = svg_points("M0 0a1 1 0 0 1 10 0", 1, p, 4096);
+    CHECK(n > 4 && near2(p[n / 2], 5, -5, 0.05f), "radii too small for the endpoints are scaled up");
+    /* curves: C S Q T, absolute and relative, reflected controls; flattened within 0.1 pixel */
+    n = svg_points("M0 0C0 40 40 40 40 0", 3, p, 4096);
+    for (i = 0, dmax = 0; i <= 200; i++) { /* the true curve against the polyline */
+        float tt = (float)i / 200, u = 1 - tt, x = 3 * (3 * u * tt * tt * 40 + tt * tt * tt * 40), y = 3 * (3 * u * u * tt * 40 + 3 * u * tt * tt * 40);
+        float best = 1e9f;
+        int k;
+        for (k = 0; k + 1 < n; k++) {
+            float ax = p[k].x, ay = p[k].y, bx = p[k + 1].x - ax, by = p[k + 1].y - ay, l2 = bx * bx + by * by;
+            float s = l2 > 0 ? AUI_CLAMP(((x - ax) * bx + (y - ay) * by) / l2, 0, 1) : 0, ex = ax + bx * s - x, ey = ay + by * s - y;
+            best = AUI_MIN(best, aui_sqrtf(ex * ex + ey * ey));
+        }
+        dmax = AUI_MAX(dmax, best);
+    }
+    CHECK(n > 2 && n <= 33 && dmax < 0.1f, "cubic flattened to %.3f px in %d points", (double)dmax, n);
+    n = svg_points("M0 0c0 10 10 10 10 0s10-10 10 0", 1, p, 4096);
+    CHECK(n > 3 && near2(p[n - 1], 20, 0, 1e-4f), "c and s with the reflected control");
+    for (i = 0, worst = 0; i < n; i++) worst |= p[i].x > 10.5f && p[i].y > 0.5f; /* reflected: the second hump is below 0 */
+    CHECK(!worst, "s reflects the previous control point");
+    n = svg_points("M0 0Q5 10 10 0T20 0q5 10 10 0t10 0", 1, p, 4096);
+    CHECK(n > 4 && near2(p[n - 1], 40, 0, 1e-4f), "Q T q t end where they should");
+    /* the area of a filled circle made of two arcs, scale 4: within 2 % of pi r^2 */
+    {
+        float area = svg_area("M2 12a10 10 0 1 0 20 0a10 10 0 1 0-20 0z", 4, 100, 100), want = AUI_PI * 40 * 40;
+        CHECK(aui_absf(area - want) / want < 0.02f, "filled circle: %.1f px for %.1f", (double)area, (double)want);
+    }
+    /* a zero-length stroked subpath is a dot */
+    {
+        aui_cmd_list cl;
+        uint8_t px[32 * 32 * 4];
+        aui_target t = {px, 32, 32, 32 * 4, AUI_PIX_RGBA8};
+        aui_irect all = {0, 0, 32, 32};
+        memset(px, 0, sizeof px);
+        aui_cmd_init(&cl);
+        aui_svg_emit(&cl, "M4 4h.01", 0, 0, 4, 6, 0x000000FFu, 0);
+        aui_raster(&t, &cl, NULL, all);
+        CHECK(px[(16 * 32 + 16) * 4 + 3] == 255 && px[(16 * 32 + 20) * 4 + 3] < 255 && px[(16 * 32 + 23) * 4 + 3] == 0,
+              "M4 4h.01 stroked: a round dot");
+        aui_cmd_free(&cl);
+    }
+    /* malformed data: the path ends where it breaks, never past 4096 points or the limits */
+    {
+        static const char alpha[] = "MmLlHhVvCcSsQqTtAaZz0123456789.-+eE, \t01";
+        static const char *seeds[] = {"M12 2a10 10 0 1 0 0 20", "M0 0c1 2 3 4 5 6s7 8 9 10", "M1 1q2 2 3 3t4 4z", "M3 3h18v18H3z"};
+        static char buf[20000];
+        for (i = 0; i < 400; i++) {
+            int len, k, kind = i % 5;
+            if (kind == 0) { /* random characters of the grammar */
+                len = 1 + (int)(rnd() % 120);
+                for (k = 0; k < len; k++) buf[k] = alpha[rnd() % (sizeof alpha - 1)];
+                buf[len] = 0;
+            } else if (kind == 1) { /* a valid path, truncated */
+                const char *s = seeds[rnd() % 4];
+                len = (int)(rnd() % (uint32_t)strlen(s));
+                memcpy(buf, s, (size_t)len);
+                buf[len] = 0;
+            } else if (kind == 2) { /* a valid path with characters changed */
+                const char *s = seeds[rnd() % 4];
+                len = (int)strlen(s);
+                memcpy(buf, s, (size_t)len + 1);
+                for (k = 0; k < 4; k++) buf[rnd() % (uint32_t)len] = alpha[rnd() % (sizeof alpha - 1)];
+            } else if (kind == 3) { /* impossible numbers */
+                static const char *odd[] = {"M1e38 1e38L1 1", "M0 0L1e999 2", "Mnan 0L1 1", "M0 0Linf 1", "M0 0a1e30 1e30 0 1 1 5 5",
+                                            "M0 0a0 0 0 1 1 5 5", "M0 0L99999999999999999999 1", "M0 0 1e-999 1e+3",
+                                            "M--1 2", "M1..2 3", "M0 0A1 1 0 2 1 3 3", "M0 0C1 1 1 1", "Z1 2 3", ".5.5.5"};
+                snprintf(buf, sizeof buf, "%s", odd[rnd() % (sizeof odd / sizeof odd[0])]);
+            } else { /* very long: 20000 characters of linetos and arcs */
+                for (len = 0, k = 0; len < (int)sizeof buf - 40; k++)
+                    len += snprintf(buf + len, sizeof buf - (size_t)len, k % 3 ? "l%d %d" : "a3 3 0 1%d 2 1", (int)(rnd() % 9) - 4,
+                                    (int)(rnd() % 2));
+                buf[0] = 'M';
+            }
+            n = svg_points(buf, 3, p, 4096);
+            if (n > 4096) bad++;
+            for (k = 0; k < n && k < 4096; k++)
+                if (p[k].x < AUI_PATH_MOVE && !(p[k].x > -1e7f && p[k].x < 1e7f && p[k].y > -1e7f && p[k].y < 1e7f)) bad++;
+        }
+        CHECK(!bad, "400 malformed paths: no point past the limits (%d)", bad);
+    }
+}
+
+static void test_icons(void) {
+    aui_ctx *ctx = aui_create();
+    uint8_t px[64 * 64 * 4];
+    aui_target t = {px, 64, 64, 64 * 4, AUI_PIX_RGBA8};
+    aui_irect all = {0, 0, 64, 64};
+    aui_rect r = {8, 8, 48, 48};
+    int i, empty = 0, outside = 0, names = 0, j;
+    ctx->decorated = 1; /* no window border in the display list: only the icon */
+    for (i = 0; i < AUI_ICON_COUNT; i++) {
+        int x, y, ink = 0;
+        aui_begin(ctx, 64, 64, 1.0f, 1.0 + i);
+        aui_icon(ctx, i, r, 0x000000FFu, 0);
+        aui_end(ctx);
+        memset(px, 0, sizeof px);
+        aui_raster(&t, aui_cmds(ctx), NULL, all);
+        for (y = 0; y < 64; y++)
+            for (x = 0; x < 64; x++) {
+                int a = px[(y * 64 + x) * 4 + 3];
+                if (!a) continue;
+                ink++;
+                if (x < 9 || x >= 55 || y < 9 || y >= 55) outside++; /* [2, 22] scaled is [12, 52], and half a stroke */
+            }
+        if (ink < 20) empty++; /* the thinnest, minimize, is one 30-pixel line */
+        if (!aui_icon_name(i)[0]) names++;
+        for (j = 0; j < i; j++) names += !strcmp(aui_icon_name(i), aui_icon_name(j));
+    }
+    CHECK(AUI_ICON_COUNT == 61, "61 icons (%d)", AUI_ICON_COUNT);
+    CHECK(!empty && !outside, "every icon draws, within its 2-unit margin (%d empty, %d pixels outside)", empty, outside);
+    CHECK(!names && !aui_icon_name(-1)[0] && !aui_icon_name(AUI_ICON_COUNT)[0], "every icon has a name of its own");
+    aui_destroy(ctx);
+}
+
+static void test_cursors(void) {
+    static const float scales[3] = {1.0f, 1.5f, 2.0f};
+    static uint8_t a[96 * 96 * 4], b[96 * 96 * 4], frames[AUI_CURSOR_FRAMES][96 * 96 * 4];
+    int c, k, d, i, bad = 0, nobody = 0, noink = 0, opaque_bg = 0, swap = 0, hot = 0, accent = 0;
+    CHECK(aui_cursor_size(1.0f) == 32 && aui_cursor_size(1.5f) == 42 && aui_cursor_size(2.0f) == 56 && aui_cursor_size(3.0f) == 84 &&
+              aui_cursor_size(9.0f) == 96,
+          "cursor sizes 32 / 42 / 56 / 84, at most 96");
+    for (k = 0; k < 3; k++)
+        for (d = 0; d < 2; d++)
+            for (c = 0; c < AUI_CURSOR_COUNT; c++) {
+                int size = aui_cursor_size(scales[k]), hx = -1, hy = -1, hx2, hy2, body = 0, ink = 0, clear = 0, clay = 0;
+                aui_cursor_raster(c, size, d, 0.3f, AUI_PIX_RGBA8, a, &hx, &hy);
+                aui_cursor_raster(c, size, d, 0.3f, AUI_PIX_BGRA8, b, &hx2, &hy2);
+                hot += hx < 0 || hy < 0 || hx >= size || hy >= size || hx != hx2 || hy != hy2;
+                for (i = 0; i < size * size; i++) {
+                    const uint8_t *q = a + i * 4;
+                    int lo = AUI_MIN(q[0], AUI_MIN(q[1], q[2])), hi = AUI_MAX(q[0], AUI_MAX(q[1], q[2]));
+                    bad += q[0] > q[3] || q[1] > q[3] || q[2] > q[3]; /* premultiplied */
+                    body += q[3] == 255 && lo > 200;
+                    ink += q[3] == 255 && hi < 110;
+                    clear += q[3] == 0;
+                    clay += q[3] == 255 && q[0] > q[2] + 60;
+                    swap += q[0] != b[i * 4 + 2] || q[2] != b[i * 4] || q[1] != b[i * 4 + 1] || q[3] != b[i * 4 + 3];
+                }
+                nobody += body < 3;
+                noink += ink < 3;
+                opaque_bg += clear < size * size / 4 || a[3] != 0; /* the corner is clear */
+                if (c == AUI_CURSOR_PROGRESS || c == AUI_CURSOR_WAIT || c == AUI_CURSOR_CROSSHAIR) accent += clay < 1;
+            }
+    CHECK(!hot, "hotspots inside the image, the same in both formats (%d)", hot);
+    CHECK(!bad, "premultiplied: no channel above alpha (%d)", bad);
+    CHECK(!nobody && !noink, "every cursor has an opaque light body and a contrasting ink outline (%d, %d)", nobody, noink);
+    CHECK(!opaque_bg, "every cursor stands on a clear background (%d)", opaque_bg);
+    CHECK(!swap, "RGBA and BGRA are the same pixels (%d)", swap);
+    CHECK(!accent, "the clay accent in the animated cursors and the crosshair (%d)", accent);
+    {
+        int hx, hy;
+        aui_cursor_raster(AUI_CURSOR_ARROW, 56, 0, 0, AUI_PIX_RGBA8, a, &hx, &hy);
+        CHECK(a[(hy * 56 + hx) * 4 + 3] > 0 && a[((hy - 2) * 56 + hx) * 4 + 3] < 255 && hx < 12 && hy < 12,
+              "the arrow's hotspot is its tip (%d, %d)", hx, hy);
+    }
+    /* the animations: 16 frames, each different from the next, closing the loop as smoothly */
+    for (c = AUI_CURSOR_PROGRESS; c <= AUI_CURSOR_WAIT; c++) {
+        long diff[AUI_CURSOR_FRAMES], sum = 0;
+        int f, same = 0, hx, hy;
+        for (f = 0; f < AUI_CURSOR_FRAMES; f++) aui_cursor_raster(c, 42, 0, (float)f / AUI_CURSOR_FRAMES, AUI_PIX_RGBA8, frames[f], &hx, &hy);
+        for (f = 0; f < AUI_CURSOR_FRAMES; f++) {
+            const uint8_t *x = frames[f], *y = frames[(f + 1) % AUI_CURSOR_FRAMES];
+            diff[f] = 0;
+            for (i = 0; i < 42 * 42 * 4; i++) diff[f] += x[i] > y[i] ? x[i] - y[i] : y[i] - x[i];
+            same += diff[f] == 0;
+            if (f < AUI_CURSOR_FRAMES - 1) sum += diff[f];
+        }
+        sum /= AUI_CURSOR_FRAMES - 1;
+        CHECK(!same, "%s: 16 frames, each different from the next", c == AUI_CURSOR_WAIT ? "WAIT" : "PROGRESS");
+        CHECK(diff[AUI_CURSOR_FRAMES - 1] * 2 > sum && diff[AUI_CURSOR_FRAMES - 1] < sum * 2,
+              "%s: the loop closes as smoothly as it runs (%ld against %ld)", c == AUI_CURSOR_WAIT ? "WAIT" : "PROGRESS",
+              diff[AUI_CURSOR_FRAMES - 1], sum);
+    }
+    {
+        int hx, hy;
+        aui_cursor_raster(AUI_CURSOR_PROGRESS, 42, 0, 1.25f, AUI_PIX_RGBA8, a, &hx, &hy);
+        aui_cursor_raster(AUI_CURSOR_PROGRESS, 42, 0, 0.25f, AUI_PIX_RGBA8, b, &hx, &hy);
+        CHECK(!memcmp(a, b, 42 * 42 * 4), "phase wraps around 1");
+        aui_cursor_raster(-3, 42, 0, 0, AUI_PIX_RGBA8, a, &hx, &hy);
+        aui_cursor_raster(AUI_CURSOR_ARROW, 42, 0, 0, AUI_PIX_RGBA8, b, &hx, &hy);
+        CHECK(!memcmp(a, b, 42 * 42 * 4), "an unknown cursor draws the arrow");
+    }
+}
+
 /* the image command's every byte is defined: two frames of the same image hash the same */
 static void test_image_hash(void) {
     static uint8_t px[8 * 8 * 4];
@@ -1728,6 +2004,9 @@ int main(int argc, char **argv) {
     test_tooltip(ctx);
     aui_destroy(ctx);
     test_image_hash();
+    test_svg();
+    test_icons();
+    test_cursors();
     free(f.p);
     test_system_fonts();
 #if defined(__linux__)

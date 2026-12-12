@@ -48,6 +48,19 @@ DARK_TIP = bytes([34, 32, 30])          # a tooltip card on ink black: mix(canva
 TITLE_Y = 26
 THEME_DX, DIRTY_DX, MIN_DX, MAX_DX, CLOSE_DX = 159, 197, 105, 63, 21   # centres, from the right edge
 TIP_Y = 51
+CURSOR_SET = 10 + 2 * 16  # the UI's ARGB cursors: ten static shapes, then PROGRESS and WAIT, 16 frames each
+HRESIZE, NWSE, PROGRESS, WAIT = 2, 7, 10, 26  # their places in a set
+
+
+def cursor_card(i, W, H):
+    """the centre of cursor card i on the demo's fourth tab, at 100 %"""
+    rx, ry, rw, rh = 16, 66, W - 32, H - 52 - 28
+    cols = int((rw - 32) / 76)
+    top = 54 + ((61 + cols - 1) // cols) * 62
+    ry, rh = ry + top + 12, rh - top - 12
+    cx, cy, cw, ch = rx + 16, ry + 12 + 30, rw - 32, rh - 24 - 30
+    w, h = (cw - 60) / 6, (ch - 12) / 2
+    return int(cx + (i % 6) * (w + 12) + w / 2), int(cy + (i // 6) * (h + 12) + h / 2)
 TABLE_ROW_Y = 66 + 128 + 12 + 34 + 10 + 32 + 2 * 28 + 14  # the table's third row, centre
 CURSOR_GLYPHS = {"sb_h_double_arrow": 108, "bottom_right_corner": 14}
 
@@ -81,10 +94,22 @@ KEYMAP.update({9: (0xFF1B, 0xFF1B), 22: (0xFF08, 0xFF08), 23: (0xFF09, 0xFE20), 
                116: (0xFF54, 0xFF54)})
 
 
+RENDER_OP, ARGB32, RGB24 = 139, 0x40, 0x41  # the RENDER extension's major opcode, two picture formats
+
+
 class FakeX:
-    def __init__(self, conn, cookie):
+    def __init__(self, conn, cookie, render=True):
         self.c = conn
         self.cookie = cookie
+        self.render = render      # offer RENDER, or the client must fall back to the cursor font
+        self.render_requests = 0
+        self.gcs = {}             # GC -> its drawable
+        self.pixmaps = {}         # pixmap -> [depth, w, h, pixels]
+        self.pictures = {}        # picture -> (pixmap, format)
+        self.argb = []            # ARGB cursors in the order made: (id, size, hotspot x, y)
+        self.freed = set()        # cursors freed
+        self.win_cursor = 0       # the window's cursor
+        self.cursor_log = []      # (time, cursor) for every ChangeWindowAttributes with CWCursor
         self.buf = b""
         self.seq = 0
         self.atoms = {"PRIMARY": 1, "ATOM": 4, "STRING": 31, "WM_NAME": 39}
@@ -262,16 +287,47 @@ class FakeX:
             self.send(struct.pack("<BxHIIIhhHHHB5x", 22, seq, self.win, self.win, 0, 0, 0, w, h, 0, 0))
             self.expose()
         elif op == 55:  # CreateGC
-            self.gc = struct.unpack("<I", r[4:8])[0]
+            gc, drawable = struct.unpack("<II", r[4:12])
+            self.gcs[gc] = drawable
+            if drawable == self.win and self.gc is None:
+                self.gc = gc
+        elif op == 53:  # CreatePixmap
+            pid, drawable, w, h = struct.unpack("<IIHH", r[4:16])
+            check(drawable == ROOT and r[1] in (1, 24, 32), f"CreatePixmap on the root, depth {r[1]}")
+            self.pixmaps[pid] = [r[1], w, h, bytearray(w * h * 4)]
+        elif op == 54:  # FreePixmap
+            self.pixmaps.pop(struct.unpack("<I", r[4:8])[0], None)
+        elif op == 98:  # QueryExtension
+            n = struct.unpack("<H", r[4:6])[0]
+            ok = self.render and r[8:8 + n] == b"RENDER"
+            self.send(struct.pack("<BxHIBBBB20x", 1, seq, 0, 1 if ok else 0, RENDER_OP if ok else 0, 0, 0))
+        elif op == RENDER_OP and self.render:
+            self.render_request(r, seq)
+        elif op == 2:  # ChangeWindowAttributes
+            win, mask = struct.unpack("<II", r[4:12])
+            if win == self.win and mask == 0x4000:
+                self.win_cursor = struct.unpack("<I", r[12:16])[0]
+                self.cursor_log.append((time.time(), self.win_cursor))
+        elif op == 95:  # FreeCursor
+            self.freed.add(struct.unpack("<I", r[4:8])[0])
         elif op == 72:  # PutImage
             fmt, depth = r[1], r[21]
             drawable, gc = struct.unpack("<II", r[4:12])
             w, h, x, y = struct.unpack("<HHhh", r[12:20])
             data = r[24:]
-            check(fmt == 2 and depth == 24 and r[20] == 0, "PutImage ZPixmap depth 24")
-            check(drawable == self.win and gc == self.gc, "PutImage on our window with our GC")
             check(len(r) <= MAX_REQ * 4, f"PutImage of {len(r)} bytes exceeds the maximum request length")
             check(len(data) == w * h * 4, f"PutImage data {len(data)} for {w}x{h}")
+            if drawable in self.pixmaps:  # a cursor image: depth 32, into its pixmap
+                pm = self.pixmaps[drawable]
+                check(fmt == 2 and depth == 32 and pm[0] == 32 and gc in self.gcs and gc != self.gc,
+                      "PutImage ZPixmap depth 32 on a depth-32 pixmap, with a GC of its own")
+                for row in range(h):
+                    if 0 <= y + row < pm[2] and x >= 0 and x + w <= pm[1]:
+                        o = ((y + row) * pm[1] + x) * 4
+                        pm[3][o:o + w * 4] = data[row * w * 4:(row + 1) * w * 4]
+                return
+            check(fmt == 2 and depth == 24 and r[20] == 0, "PutImage ZPixmap depth 24")
+            check(drawable == self.win and gc == self.gc, "PutImage on our window with our GC")
             self.put_images += 1
             self.put_bytes += len(data)
             self.max_put = max(self.max_put, len(r))
@@ -289,10 +345,37 @@ class FakeX:
             self.ungrabs += 1
         elif op == 94:  # CreateGlyphCursor: the source glyph
             self.glyph_cursors.add(struct.unpack("<H", r[16:18])[0])
-        elif op in (2, 22, 24, 45, 12, 60, 54):
-            pass  # cursor, selections, fonts: nothing to answer
+        elif op in (22, 24, 45, 12, 60):
+            pass  # selections, fonts, free GC: nothing to answer
         else:
             self.unknown.add(op)
+
+    def render_request(self, r, seq):
+        self.render_requests += 1
+        minor = r[1]
+        if minor == 0:  # QueryVersion: 0.11
+            self.send(struct.pack("<BxHIII16x", 1, seq, 0, 0, 11))
+        elif minor == 1:  # QueryPictFormats: ARGB32 and RGB24, no screens
+            fmts = struct.pack("<IBBxxHHHHHHHHI", ARGB32, 1, 32, 16, 0xFF, 8, 0xFF, 0, 0xFF, 24, 0xFF, 0)
+            fmts += struct.pack("<IBBxxHHHHHHHHI", RGB24, 1, 24, 16, 0xFF, 8, 0xFF, 0, 0xFF, 0, 0, 0)
+            self.send(struct.pack("<BxHIIIIII4x", 1, seq, len(fmts) // 4, 2, 0, 0, 0, 0) + fmts)
+        elif minor == 4:  # CreatePicture
+            pid, drawable, fmt = struct.unpack("<III", r[4:16])
+            check(drawable in self.pixmaps and fmt == ARGB32, "RenderCreatePicture of a pixmap in ARGB32")
+            self.pictures[pid] = (drawable, fmt)
+        elif minor == 27:  # CreateCursor: the picture's pixels, checked
+            cid, pic, hx, hy = struct.unpack("<IIHH", r[4:16])
+            check(pic in self.pictures, "RenderCreateCursor of a picture")
+            depth, w, h, px = self.pixmaps[self.pictures[pic][0]]
+            check(depth == 32 and w == h and 0 <= hx < w and 0 <= hy < h, f"ARGB cursor {w}x{h}, hotspot ({hx}, {hy}) inside")
+            alpha = px[3::4]
+            check(max(alpha) == 255 and min(alpha) == 0, "an ARGB cursor: opaque pixels and clear ones")
+            check(all(px[i] <= px[i | 3] for i in range(0, len(px)) if i & 3 != 3), "ARGB cursor pixels premultiplied")
+            self.argb.append((cid, w, hx, hy))
+        elif minor == 7:  # FreePicture
+            self.pictures.pop(struct.unpack("<I", r[4:8])[0], None)
+        else:
+            self.unknown.add((RENDER_OP, minor))
 
     def dump(self, path):
         """the composed frame as a PNG (AUI_MOCK_DUMP=path, for debugging)"""
@@ -332,8 +415,11 @@ class FakeX:
         raise Fail("the client never went quiet")
 
 
-def start(demo, display, xauth, extra=()):
+def start(demo, display, xauth, extra=(), debug=False):
     env = dict(os.environ, DISPLAY=display, XAUTHORITY=xauth)
+    if debug:
+        env["AUI_X11_DEBUG"] = "1"  # X11 errors reported on stderr
+        env["AUI_CURSOR_DEBUG"] = "1"  # and the cursors made
     env.pop("AUI_SCALE", None)
     return subprocess.Popen([demo] + list(extra), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
@@ -384,11 +470,13 @@ def menu_and_window(x, W, H, report):
     check(x.pixel(0, H // 2) == DARK_BORDER and x.pixel(W - 1, H // 2) == DARK_BORDER and x.pixel(1, H // 2) == DARK_PAGE,
           f"the UI's 1-pixel window border: {x.pixel(0, H // 2).hex()}")
     # an edge: its resize cursor, and a press hands the resize to the window manager
+    cur = x.argb[-CURSOR_SET:]
     x.motion(W - 2, H // 2)
     x.settle()
+    check(x.win_cursor == cur[HRESIZE][0], "the right edge: the UI's left-right resize cursor")
     x.motion(W - 3, H - 3)
     x.settle()
-    check({108, 14} <= x.glyph_cursors, f"resize cursors from the cursor font: {sorted(x.glyph_cursors)}")
+    check(x.win_cursor == cur[NWSE][0], "the bottom-right corner: the UI's diagonal resize cursor")
     n, u = len(x.sent), x.ungrabs
     x.press(W - 2, H // 2)
     x.settle()
@@ -435,10 +523,53 @@ def menu_and_window(x, W, H, report):
     report["window"] = len(x.sent)
 
 
-def full_session(demo, listener, display, xauth, cookie, scenario):
-    proc = start(demo, display, xauth)
+def animated_cursors(x, W, H, report):
+    """the fourth tab's cursor cards: an animated cursor turns by ChangeWindowAttributes alone"""
+    cur = x.argb[-CURSOR_SET:]
+    x.settle()  # the page drawn and quiet first: this mock is slow at copying frames
+    for name, card, first in (("PROGRESS", 10, PROGRESS), ("WAIT", 11, WAIT)):
+        frames = [c[0] for c in cur[first:first + 16]]
+        x.motion(*cursor_card(card, W, H))
+        t0 = time.time()
+        while time.time() - t0 < 0.4:  # the card's hover is drawn
+            x.pump(0.02)
+        puts, all_log = x.put_images, []
+        # the median gap, not the count: a busy machine may stall the stream, and a late frame
+        # is skipped, never made up in a burst; up to three windows of 1.5 s, so that a busy
+        # test machine is not taken for a slow timer (a slow timer fails all three)
+        for attempt in range(3):
+            n = len(x.cursor_log)
+            t0 = time.time()
+            while time.time() - t0 < 1.5:
+                x.pump(0.02)
+            stamps = [t for t, _ in x.cursor_log[n:]]
+            log = [c for _, c in x.cursor_log[n:]]
+            all_log += log
+            gaps = sorted(b - a for a, b in zip(stamps, stamps[1:]))
+            median = gaps[len(gaps) // 2] if gaps else 0
+            if len(log) >= 12 and 0.040 <= median <= 0.065:
+                break
+        check(len(log) >= 12 and 0.040 <= median <= 0.065 and all(c in frames for c in all_log),
+              f"{name}: a new frame every {median * 1000:.0f} ms, its own ({len(log)} in 1.5 s, window {attempt + 1})")
+        log = all_log
+        check(all(log[i] != log[i + 1] for i in range(len(log) - 1)), f"{name}: every change a new frame")
+        check(x.put_images == puts, f"{name}: turning draws nothing ({x.put_images - puts} PutImage)")
+        report[name] = (len(log), median)
+    x.motion(*cursor_card(0, W, H))  # back to a static cursor: the timer stops
+    t0 = time.time()
+    while time.time() - t0 < 0.4:
+        x.pump(0.02)
+    before = x.requests
+    t0 = time.time()
+    while time.time() - t0 < 1.2:
+        x.pump(0.1)
+    check(x.win_cursor == cur[0][0] and x.requests == before, f"the arrow card: a static cursor, nothing sent ({x.requests - before})")
+
+
+def full_session(demo, listener, display, xauth, cookie, scenario, render=True, extra=()):
+    proc = start(demo, display, xauth, extra)
     conn = accept(listener, proc)
-    x = FakeX(conn, cookie)
+    x = FakeX(conn, cookie, render)
     try:
         check(x.handshake(), "handshake with the right cookie")
         x.run_until(lambda: x.mapped and x.win, 20, "window mapped")
@@ -453,7 +584,20 @@ def full_session(demo, listener, display, xauth, cookie, scenario):
         motif = x.props.get(x.atom("_MOTIF_WM_HINTS"))
         check(motif and motif[0] == x.atom("_MOTIF_WM_HINTS") and motif[1] == 32 and struct.unpack("<5I", motif[2]) == (2, 0, 0, 0, 0),
               f"_MOTIF_WM_HINTS: decorations, none ({motif})")
-        if scenario:
+        if render:  # the UI's vector cursors, uploaded once as 32-bit ARGB cursors
+            check(len(x.argb) == CURSOR_SET and not x.glyph_cursors,
+                  f"{CURSOR_SET} ARGB cursors made through RENDER, none from the cursor font ({len(x.argb)})")
+            # the window's cursor is set after the first frame is sent: wait for it
+            x.run_until(lambda: x.win_cursor == x.argb[0][0], 10, "the window shows the UI's arrow")
+            check(x.argb[0][2] < x.argb[0][1] // 3 and x.argb[0][3] < x.argb[0][1] // 3, "the arrow's hotspot at its tip")
+        else:  # no RENDER: the cursor font, and not a single RENDER request
+            x.run_until(lambda: 68 in x.glyph_cursors, 10, "without RENDER, the cursor font's arrow")
+            check(not x.argb and not x.render_requests, "without RENDER, no ARGB cursor and not one RENDER request")
+        if scenario == "cursors":
+            report = {}
+            animated_cursors(x, W, H, report)
+            x.client_message(x.atom("WM_PROTOCOLS"), x.atom("WM_DELETE_WINDOW"), 0)
+        elif scenario:
             report = {"first frame": (x.put_images, x.put_bytes)}
             check(x.pixel(5, 60) == LIGHT_PAGE, f"warm paper page colour at (5,60): {x.pixel(5, 60).hex()}")
             check(x.pixel(0, 60) == LIGHT_BORDER, f"the UI's window border at (0,60): {x.pixel(0, 60).hex()}")
@@ -466,6 +610,8 @@ def full_session(demo, listener, display, xauth, cookie, scenario):
             x.run_until(lambda: x.painted > W * H // 2, 20, "repaint after the theme click")
             x.settle()
             check(x.pixel(5, 60) == DARK_PAGE, f"ink-black page colour after the theme button: {x.pixel(5, 60).hex()}")
+            check(len(x.argb) == 2 * CURSOR_SET and all(c[0] in x.freed for c in x.argb[:CURSOR_SET]) and
+                  x.win_cursor in [c[0] for c in x.argb[CURSOR_SET:]], "the cursors redrawn for the ink-black theme, the old ones freed")
             # tooltips: none on the button just clicked, though the pointer rests on it; on its
             # neighbour one shows after the hover delay, from one wake-up, and then the window
             # sends nothing at all while it rests
@@ -535,7 +681,10 @@ def full_session(demo, listener, display, xauth, cookie, scenario):
                 break
         rc, err = finish(proc)
         check(rc == 0, f"clean exit after {'WM_DELETE_WINDOW' if scenario else 'the close button'} (exit {rc}): {err}")
-        return report if scenario else {"requests": x.requests, "put_images": x.put_images}
+        if scenario:
+            report["argb"] = len(x.argb)
+            return report
+        return {"requests": x.requests, "put_images": x.put_images, "glyphs": sorted(x.glyph_cursors)}
     except Fail as e:
         if os.environ.get("AUI_MOCK_DUMP"):
             x.dump(os.environ["AUI_MOCK_DUMP"])
@@ -572,7 +721,8 @@ def main():
         lst.bind("\0/tmp/.X11-unix/X%d" % disp)
         lst.listen(4)
         rep = full_session(demo, lst, ":%d" % disp, xauth, cookie, True)
-        print(f"x11 mock: abstract socket :{disp}, MIT-MAGIC-COOKIE-1 accepted, _MOTIF_WM_HINTS no frame; first frame "
+        print(f"x11 mock: abstract socket :{disp}, MIT-MAGIC-COOKIE-1 accepted, _MOTIF_WM_HINTS no frame, RENDER: "
+              f"{rep['argb']} ARGB vector cursors (a set, redrawn for the theme); first frame "
               f"{rep['first frame'][0]} PutImage slices ({rep['first frame'][1]} bytes, largest request {rep['max_put']} <= "
               f"{MAX_REQ * 4}); theme click, tooltip after {rep['tooltip']:.2f} s and 0 requests while it rests, typing, wheel, hover, the UI's context menu (Escape, click), its 1-pixel border, "
               f"edge resize and title bar move (_NET_WM_MOVERESIZE), double click and buttons (_NET_WM_STATE, WM_CHANGE_STATE), "
@@ -591,6 +741,12 @@ def main():
         conn.close()
         check(rc != 0 and "refused" in err, f"refused connection reported (exit {rc}): {err.strip()}")
         print(f"x11 mock: wrong cookie refused, exit {rc}: {err.strip()}")
+
+        # the fourth tab: the animated cursors turn by ChangeWindowAttributes alone
+        rep = full_session(demo, lst, ":%d" % disp, xauth, cookie, "cursors", True, ["--tab", "3"])
+        print(f"x11 mock: animated vector cursors: PROGRESS {rep['PROGRESS'][0]} and WAIT {rep['WAIT'][0]} frames in 1.5 s "
+              f"(median {rep['PROGRESS'][1] * 1000:.0f} and {rep['WAIT'][1] * 1000:.0f} ms), "
+              f"no PutImage while they turn; back on the arrow: 0 requests")
         lst.close()
 
         # 3. DISPLAY as a socket path
@@ -598,9 +754,10 @@ def main():
         lst = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         lst.bind(path)
         lst.listen(4)
-        rep = full_session(demo, lst, "%s:%d" % (path, disp), xauth, cookie, False)
+        rep = full_session(demo, lst, "%s:%d" % (path, disp), xauth, cookie, False, False)
         lst.close()
-        print(f"x11 mock: DISPLAY as a socket path: connected, window, {rep['put_images']} PutImage, the UI's close button: clean exit")
+        print(f"x11 mock: DISPLAY as a socket path, a server without RENDER: the cursor font (glyphs {rep['glyphs']}), "
+              f"{rep['put_images']} PutImage, the UI's close button: clean exit")
 
         # 4. a real Xvfb, if there is one
         if a.xvfb:
@@ -618,10 +775,13 @@ def main():
                     end = time.time() + 20
                     while not os.path.exists("/tmp/.X11-unix/X%d" % n) and time.time() < end:
                         time.sleep(0.1)
-                    proc = start(demo, ":%d" % n, xa, ["--frames", "40"])
+                    proc = start(demo, ":%d" % n, xa, ["--frames", "40"], debug=True)
                     rc, err = finish(proc, 60)
                     check(rc == 0, f"Xvfb run exit {rc}: {err}")
-                    print(f"x11 mock: real Xvfb :{n}: 40 frames, clean exit")
+                    check("error" not in err, f"Xvfb accepted every request, the RENDER cursors included: {err.strip()[-400:]}")
+                    check("aui: 42 vector cursors built at 32 px (light) through RENDER, 0 failed" in err,
+                          f"Xvfb: the vector cursors made through RENDER, not the cursor font: {err.strip()[-400:]}")
+                    print(f"x11 mock: real Xvfb :{n}: 40 frames, 42 ARGB vector cursors made through RENDER without one X error, clean exit")
                 finally:
                     srv.terminate()
                     srv.wait(10)

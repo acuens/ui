@@ -10,6 +10,12 @@
  * (the default) WM_NCCALCSIZE gives the whole window to the client area, the UI draws the
  * border, the title bar and its buttons, and WM_NCHITTEST answers from aui_window_hit, so
  * that moving, resizing and double-click to maximize are the system's own.
+ *
+ * Cursors are the UI's vector cursors (aui_cursor_raster) made into 32-bit alpha cursors
+ * with CreateIconIndirect at the window's scale and theme; WM_SETCURSOR sets them over the
+ * client area and over every border and corner, WM_TIMER turns progress and wait through
+ * their 16 frames without drawing a frame of the window. aui_app.system_cursors keeps the
+ * system's.
  */
 #if defined(_WIN32)
 
@@ -250,6 +256,9 @@ typedef struct win {
     int timer_armed;
     int tracking;
     dpi_win_fn dpi_for_window;
+    /* the UI's vector cursors as hardware cursors, for one size and theme */
+    HCURSOR cur[AUI_CURSOR_COUNT], anim[2][AUI_CURSOR_FRAMES];
+    int cur_size, cur_dark, anim_idx, anim_timer;
 } win;
 
 static win g_win;
@@ -303,8 +312,96 @@ static void make_dib(win *w, int cw, int ch) {
     aui_invalidate_all(w->ctx);
 }
 
-static HCURSOR cursor_handle(int c) {
+/* One vector cursor frame as a hardware cursor: the UI's rasterizer draws it premultiplied,
+ * Windows composes cursors with straight alpha; a 32-bit top-down DIB with an alpha mask and
+ * an empty monochrome mask make an alpha cursor. The bitmaps are copied by the system. */
+static HCURSOR make_cursor(int c, int size, int dark, float phase) {
+    BITMAPV5HEADER bi;
+    HBITMAP color = NULL, mask = NULL;
+    HCURSOR h = NULL;
+    void *bits = NULL;
+    uint8_t *px = malloc((size_t)size * (size_t)size * 4), *zero = calloc((size_t)((size + 15) / 16) * 2 * (size_t)size, 1);
+    int i, hx = 0, hy = 0;
+    if (px && zero) {
+        aui_cursor_raster(c, size, dark, phase, AUI_PIX_BGRA8, px, &hx, &hy);
+        for (i = 0; i < size * size; i++) {
+            uint8_t *p = px + (size_t)i * 4;
+            unsigned a = p[3], k;
+            if (a && a < 255)
+                for (k = 0; k < 3; k++) {
+                    unsigned v = (p[k] * 255u + a / 2) / a;
+                    p[k] = (uint8_t)(v > 255 ? 255 : v);
+                }
+        }
+        memset(&bi, 0, sizeof bi);
+        bi.bV5Size = sizeof bi;
+        bi.bV5Width = size;
+        bi.bV5Height = -size; /* top-down */
+        bi.bV5Planes = 1;
+        bi.bV5BitCount = 32;
+        bi.bV5Compression = BI_BITFIELDS;
+        bi.bV5RedMask = 0x00FF0000;
+        bi.bV5GreenMask = 0x0000FF00;
+        bi.bV5BlueMask = 0x000000FF;
+        bi.bV5AlphaMask = 0xFF000000;
+        color = CreateDIBSection(NULL, (BITMAPINFO *)&bi, DIB_RGB_COLORS, &bits, NULL, 0);
+        mask = CreateBitmap(size, size, 1, 1, zero);
+        if (color && bits && mask) {
+            ICONINFO ii;
+            memcpy(bits, px, (size_t)size * (size_t)size * 4);
+            ii.fIcon = FALSE;
+            ii.xHotspot = (DWORD)hx;
+            ii.yHotspot = (DWORD)hy;
+            ii.hbmMask = mask;
+            ii.hbmColor = color;
+            h = CreateIconIndirect(&ii);
+        }
+    }
+    if (color) DeleteObject(color);
+    if (mask) DeleteObject(mask);
+    free(px);
+    free(zero);
+    return h;
+}
+
+static void free_cursors(HCURSOR *c, int n) {
+    int i;
+    for (i = 0; i < n; i++)
+        if (c[i]) DestroyIcon(c[i]);
+}
+
+/* the whole set for the window's scale and theme; the old set goes once the new one is set */
+static HCURSOR cursor_handle(win *w, int c);
+static void build_cursors(win *w) {
+    HCURSOR old[AUI_CURSOR_COUNT + 2 * AUI_CURSOR_FRAMES];
+    int size = aui_cursor_size(w->scale), dark = aui_theme_get(w->ctx)->dark, c, f, failed = 0;
+    if (w->app->system_cursors) return;
+    memcpy(old, w->cur, sizeof w->cur);
+    memcpy(old + AUI_CURSOR_COUNT, w->anim, sizeof w->anim);
+    for (c = 0; c < AUI_CURSOR_COUNT; c++) {
+        w->cur[c] = c == AUI_CURSOR_PROGRESS || c == AUI_CURSOR_WAIT ? NULL : make_cursor(c, size, dark, 0);
+        failed += !w->cur[c] && c != AUI_CURSOR_PROGRESS && c != AUI_CURSOR_WAIT;
+    }
+    for (c = 0; c < 2; c++)
+        for (f = 0; f < AUI_CURSOR_FRAMES; f++) {
+            w->anim[c][f] = make_cursor(AUI_CURSOR_PROGRESS + c, size, dark, (float)f / AUI_CURSOR_FRAMES);
+            failed += !w->anim[c][f];
+        }
+    w->cur_size = size;
+    w->cur_dark = dark;
+    if (w->tracking) SetCursor(cursor_handle(w, w->cursor));
+    free_cursors(old, AUI_CURSOR_COUNT + 2 * AUI_CURSOR_FRAMES);
+    if (getenv("AUI_CURSOR_DEBUG"))
+        fprintf(stderr, "aui: %d vector cursors built at %d px (%s), %d failed\n", AUI_CURSOR_COUNT - 2 + 2 * AUI_CURSOR_FRAMES,
+                size, dark ? "dark" : "light", failed);
+}
+
+static HCURSOR cursor_handle(win *w, int c) {
     LPCWSTR id = IDC_ARROW;
+    if (!w->app->system_cursors && c >= 0 && c < AUI_CURSOR_COUNT) {
+        HCURSOR h = c == AUI_CURSOR_PROGRESS ? w->anim[0][w->anim_idx] : c == AUI_CURSOR_WAIT ? w->anim[1][w->anim_idx] : w->cur[c];
+        if (h) return h;
+    }
     switch (c) {
     case AUI_CURSOR_IBEAM: id = IDC_IBEAM; break;
     case AUI_CURSOR_HRESIZE: id = IDC_SIZEWE; break;
@@ -313,9 +410,24 @@ static HCURSOR cursor_handle(int c) {
     case AUI_CURSOR_VRESIZE: id = IDC_SIZENS; break;
     case AUI_CURSOR_NESW: id = IDC_SIZENESW; break;
     case AUI_CURSOR_NWSE: id = IDC_SIZENWSE; break;
+    case AUI_CURSOR_CROSSHAIR: id = IDC_CROSS; break;
+    case AUI_CURSOR_NOT_ALLOWED: id = IDC_NO; break;
+    case AUI_CURSOR_PROGRESS: id = IDC_APPSTARTING; break;
+    case AUI_CURSOR_WAIT: id = IDC_WAIT; break;
     default: break;
     }
     return LoadCursorW(NULL, id);
+}
+
+/* the animated cursors turn on a 50 ms timer that only swaps the cursor: no frame is drawn;
+ * any other cursor stops it */
+static void cursor_timer(win *w) {
+    int animated = !w->app->system_cursors && (w->cursor == AUI_CURSOR_PROGRESS || w->cursor == AUI_CURSOR_WAIT);
+    if (animated && !w->anim_timer) w->anim_timer = SetTimer(w->hwnd, 1, 1000 / 20, NULL) != 0;
+    if (!animated && w->anim_timer) {
+        KillTimer(w->hwnd, 1);
+        w->anim_timer = 0;
+    }
 }
 
 static void clip_set(void *p, const char *utf8) {
@@ -455,6 +567,8 @@ static void do_frame(win *w) {
     w->frames++;
     /* the system's title bar, if there is one, follows the theme */
     if (w->app->decorated && aui_theme_get(w->ctx)->dark != w->dark) set_dark_title(w, aui_theme_get(w->ctx)->dark);
+    /* the cursors follow the theme */
+    if (!w->app->system_cursors && aui_theme_get(w->ctx)->dark != w->cur_dark) build_cursors(w);
     if (aui_cursor(w->ctx) != w->cursor) {
         POINT p;
         RECT cr;
@@ -462,7 +576,8 @@ static void do_frame(win *w) {
         GetCursorPos(&p);
         ScreenToClient(w->hwnd, &p);
         GetClientRect(w->hwnd, &cr);
-        if (PtInRect(&cr, p) && GetForegroundWindow() == w->hwnd) SetCursor(cursor_handle(w->cursor));
+        if (PtInRect(&cr, p) && GetForegroundWindow() == w->hwnd) SetCursor(cursor_handle(w, w->cursor));
+        cursor_timer(w);
     }
     update_ime(w);
     if (aui_quit_requested(w->ctx) || (w->app->exit_after_frames > 0 && w->frames >= w->app->exit_after_frames))
@@ -603,6 +718,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         const RECT *r = (const RECT *)lp;
         w->scale = (float)LOWORD(wp) / 96.0f;
         SetWindowPos(h, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        if (aui_cursor_size(w->scale) != w->cur_size) build_cursors(w); /* cursors at the new scale */
         aui_invalidate_all(ctx);
         w->need_frame = 1;
         return 0;
@@ -613,10 +729,28 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         mm->ptMinTrackSize.y = (LONG)(420 * (w->scale > 0 ? w->scale : 1));
         return 0;
     }
-    case WM_SETCURSOR:
-        if (LOWORD(lp) == HTCLIENT) {
-            SetCursor(cursor_handle(w->cursor));
+    case WM_SETCURSOR: { /* the whole window, edges and title bar included, shows the UI's cursors */
+        int c = -1;
+        switch (LOWORD(lp)) {
+        case HTCLIENT: c = w->cursor; break;
+        case HTCAPTION: c = AUI_CURSOR_ARROW; break;
+        case HTLEFT: case HTRIGHT: c = AUI_CURSOR_HRESIZE; break;
+        case HTTOP: case HTBOTTOM: c = AUI_CURSOR_VRESIZE; break;
+        case HTTOPLEFT: case HTBOTTOMRIGHT: c = AUI_CURSOR_NWSE; break;
+        case HTTOPRIGHT: case HTBOTTOMLEFT: c = AUI_CURSOR_NESW; break;
+        default: break;
+        }
+        if (c >= 0 && (LOWORD(lp) == HTCLIENT || !w->app->system_cursors)) {
+            SetCursor(cursor_handle(w, c));
             return TRUE;
+        }
+        break;
+    }
+    case WM_TIMER:
+        if (wp == 1) { /* the next frame of an animated cursor: the cursor only, no frame drawn */
+            w->anim_idx = (w->anim_idx + 1) & (AUI_CURSOR_FRAMES - 1);
+            if (w->tracking) SetCursor(cursor_handle(w, w->cursor));
+            return 0;
         }
         break;
     case WM_MOUSEMOVE:
@@ -832,6 +966,7 @@ int aui_run(aui_ctx *ctx, const aui_app *app) {
         DwmSetWindowAttribute(w->hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &pref, sizeof pref);
         SetWindowPos(w->hwnd, NULL, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
+    build_cursors(w); /* the vector cursors, at the window's scale */
     DragAcceptFiles(w->hwnd, TRUE);
     w->timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     if (!w->timer) w->timer = CreateWaitableTimerW(NULL, TRUE, NULL);
@@ -871,6 +1006,8 @@ int aui_run(aui_ctx *ctx, const aui_app *app) {
     }
 done:
     if (w->timer) CloseHandle(w->timer);
+    free_cursors(w->cur, AUI_CURSOR_COUNT); /* the window is gone: no cursor of ours is in use */
+    free_cursors(&w->anim[0][0], 2 * AUI_CURSOR_FRAMES);
     if (w->dib) {
         SelectObject(w->mem, w->old);
         DeleteObject(w->dib);

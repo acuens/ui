@@ -24,10 +24,20 @@ tools (a process manager, an image viewer, a reader).
   (sortable header, resizable columns, tree rows, smooth scrolling, draggable scroll bar,
   keyboard, context menu), a text field (UTF-8 by code point, selection, clipboard, IME
   composition with the candidate window at the caret), sparklines, an image viewport
-  (10 %–1600 % around the pointer, mip levels, checkerboard), vector icons, popup menus
+  (10 %–1600 % around the pointer, mip levels, checkerboard), popup menus
   (danger and disabled items, right-aligned shortcut hints, keyboard), tooltips (a hover
   delay without polling: one wake-up, then no CPU while the pointer rests; quicker from one
   to the next; kept inside the window; shortcut hints), dropped files.
+- **Its own icons and cursors, as vectors.** An SVG path engine in C99 (`M L H V C S Q T A Z`,
+  absolute and relative, compact numbers and arc flags; curves and arcs flattened within
+  0.1 pixel; malformed data ends the path where it breaks) draws 61 original icons on a
+  24-unit grid (`aui_icon`, `aui_icon_name`) and any path of yours (`aui_svg_path`). The
+  same engine draws 12 cursors — arrow, I-beam, hand, move, four resize directions,
+  crosshair, not-allowed, progress and wait — rasterized once at the window's scale for the
+  warm paper or ink-black theme and handed to the system as real hardware cursors (Win32
+  alpha cursors, X11 RENDER ARGB cursors, `NSCursor`). Progress and wait turn through 16
+  frames, 50 ms each, without drawing a frame of the window. `aui_set_cursor` picks one;
+  `aui_app.system_cursors = 1` keeps the system's.
 - **The whole window is the UI's.** No system menu and, by default, no system frame: popup
   menus, tooltips, the 1-pixel window border, the title bar and its minimize, maximize and
   close buttons are drawn with the same five primitives on every platform. The application marks
@@ -62,15 +72,17 @@ runs under Bash 3.2 (macOS) to 5.x.
 
 `build/aui_demo` is one portable file under 256 KB:
 
-- no arguments: the window, with three tabs — overview and table (live sparklines, a
+- no arguments: the window, with four tabs — overview and table (live sparklines, a
   search field that filters 100,000 processes, the tree table, a context menu with a
   danger item and shortcut hints, dropped files), typography (sizes 11 to 32 px, tabular
-  digits, the fonts found and the atlas), and the image viewport; a theme switch and a
-  switch that frames the redrawn regions in red; the top bar is the window's title bar,
-  with the window's own minimize, maximize and close buttons;
-- `--snapshot DIR`: six PNG files rendered without a window (`demo-light.png`,
+  digits, the fonts found and the atlas), the image viewport, and icons and cursors (the 61
+  icons, each named in its tooltip; the 12 cursors on cards that put each one under the
+  pointer); a theme switch and a switch that frames the redrawn regions in red; the top
+  bar is the window's title bar, with the window's own minimize, maximize and close buttons;
+- `--snapshot DIR`: seven PNG files rendered without a window (`demo-light.png`,
   `demo-dark.png`, `demo-type.png`, `demo-image.png`, `demo-menu.png`, the table's
-  context menu, and `demo-tooltip.png`, a title bar button's tooltip; 1280 × 800 at 1.5×);
+  context menu, `demo-tooltip.png`, a title bar button's tooltip, and `demo-icons.png`,
+  the icons and cursors tab; 1280 × 800 at 1.5×);
 - `--bench`: the 100,000-row table frame at 1920 × 1080, a dirty refresh, 1000 distinct
   Hanzi cold and from the atlas, SIMD against the scalar reference;
 - `--selftest`: built-in checks; also `--font FILE`, `--mono FILE`, `--scale S`,

@@ -320,6 +320,9 @@ aui_vec2 aui_size(aui_ctx *ctx) {
 
 void aui_set_debug_dirty(aui_ctx *ctx, int on) { ctx->debug_dirty = on; }
 int aui_cursor(aui_ctx *ctx) { return ctx->cursor; }
+void aui_set_cursor(aui_ctx *ctx, int cursor) {
+    if (cursor >= 0 && cursor < AUI_CURSOR_COUNT) ctx->cursor = cursor;
+}
 int aui_quit_requested(aui_ctx *ctx) { return ctx->quit; }
 void aui_quit(aui_ctx *ctx) { ctx->quit = 1; }
 
@@ -1073,79 +1076,6 @@ static int circle_pts(aui_vec2 *o, float cx, float cy, float r, int n) {
     return n;
 }
 
-typedef struct icon_xf { float x, y, k; } icon_xf;
-
-static void ipath(aui_ctx *ctx, const icon_xf *t, const float *xy, int n, float w, aui_color c, uint32_t flags) {
-    aui_vec2 v[32];
-    int i;
-    for (i = 0; i < n && i < 32; i++) {
-        v[i].x = t->x + xy[2 * i] * t->k;
-        v[i].y = t->y + xy[2 * i + 1] * t->k;
-    }
-    aui_draw_path(ctx, v, n, w, c, flags);
-}
-
-static void icircle(aui_ctx *ctx, const icon_xf *t, float cx, float cy, float r, float w, aui_color c, uint32_t flags) {
-    aui_vec2 v[40];
-    int n = circle_pts(v, t->x + cx * t->k, t->y + cy * t->k, r * t->k, r * t->k * ctx->scale > 6 ? 40 : 24);
-    aui_draw_path(ctx, v, n, w, c, flags | AUI_PATH_CLOSED);
-}
-
-static void moon(aui_ctx *ctx, const icon_xf *t, aui_color c) {
-    /* crescent: the big circle's arc outside the small circle, then the small circle's arc
-     * inside the big one, sampled and joined */
-    aui_vec2 a[64], b[64], out[130];
-    float c1x = 8, c1y = 8.5f, r1 = 5.6f, c2x = 11, c2y = 5.4f, r2 = 4.6f;
-    int i, na = 0, nb = 0, k = 0, start = -1;
-    const int N = 64;
-    for (i = 0; i < N && start < 0; i++) { /* first point outside the small circle after one inside */
-        float a0 = 2 * AUI_PI * (float)i / N, a1 = 2 * AUI_PI * (float)(i + 1) / N;
-        float x0 = c1x + r1 * aui_cosf(a0) - c2x, y0 = c1y + r1 * aui_sinf(a0) - c2y;
-        float x1 = c1x + r1 * aui_cosf(a1) - c2x, y1 = c1y + r1 * aui_sinf(a1) - c2y;
-        if (x0 * x0 + y0 * y0 < r2 * r2 && x1 * x1 + y1 * y1 >= r2 * r2) start = i + 1;
-    }
-    if (start < 0) start = 0;
-    for (i = 0; i < N; i++) {
-        float an = 2 * AUI_PI * (float)(start + i) / N, x = c1x + r1 * aui_cosf(an), y = c1y + r1 * aui_sinf(an);
-        float dx = x - c2x, dy = y - c2y;
-        if (dx * dx + dy * dy < r2 * r2) break;
-        a[na].x = x;
-        a[na++].y = y;
-    }
-    for (i = 0; i < N; i++) { /* small circle, backwards, the part inside the big one */
-        float an = -2 * AUI_PI * (float)i / N, x = c2x + r2 * aui_cosf(an), y = c2y + r2 * aui_sinf(an);
-        float dx = x - c1x, dy = y - c1y;
-        if (dx * dx + dy * dy <= r1 * r1) {
-            b[nb].x = x;
-            b[nb++].y = y;
-        } else if (nb) {
-            break;
-        }
-    }
-    if (nb > 1) { /* the run may wrap around the start: rotate it so it is contiguous */
-        float ex = a[na ? na - 1 : 0].x, ey = a[na ? na - 1 : 0].y;
-        float d0 = (b[0].x - ex) * (b[0].x - ex) + (b[0].y - ey) * (b[0].y - ey);
-        float d1 = (b[nb - 1].x - ex) * (b[nb - 1].x - ex) + (b[nb - 1].y - ey) * (b[nb - 1].y - ey);
-        if (d1 < d0)
-            for (i = 0; i < nb / 2; i++) {
-                aui_vec2 tmp = b[i];
-                b[i] = b[nb - 1 - i];
-                b[nb - 1 - i] = tmp;
-            }
-    }
-    for (i = 0; i < na; i++) {
-        out[k].x = t->x + a[i].x * t->k;
-        out[k++].y = t->y + a[i].y * t->k;
-    }
-    for (i = 0; i < nb; i++) {
-        out[k].x = t->x + b[i].x * t->k;
-        out[k++].y = t->y + b[i].y * t->k;
-    }
-    aui_draw_path(ctx, out, k, 0, c, AUI_PATH_FILL | AUI_PATH_CLOSED);
-}
-
-/* minimize, maximize and restore on whole physical pixels: a 10-unit glyph in a 16-unit box,
- * strokes of whole pixels, so they stay sharp at any scale */
 static void window_glyph(aui_ctx *ctx, int icon, aui_rect r, aui_color c, float sw) {
     aui_rect p = snap(ctx, r), q;
     float s = aui_roundf(AUI_MIN(p.w, p.h) * 10.0f / 16.0f), lw = (float)AUI_MAX(1, (int)aui_floorf(sw * ctx->scale + 0.25f));
@@ -1185,121 +1115,12 @@ static void window_glyph(aui_ctx *ctx, int icon, aui_rect r, aui_color c, float 
     }
 }
 
+/* the built-in icons are SVG paths (aui_svg.c); the window controls stay on whole pixels */
 void aui_icon(aui_ctx *ctx, int icon, aui_rect r, aui_color c, float sw) {
-    icon_xf t;
-    float k = AUI_MIN(r.w, r.h) / 16.0f;
-    t.k = k;
-    t.x = r.x + (r.w - 16 * k) * 0.5f;
-    t.y = r.y + (r.h - 16 * k) * 0.5f;
-    if (sw <= 0) sw = 1.5f;
-    switch (icon) {
-    case AUI_ICON_SEARCH: {
-        static const float h[] = {10.4f, 10.4f, 13.6f, 13.6f};
-        icircle(ctx, &t, 7, 7, 4.6f, sw, c, AUI_PATH_STROKE);
-        ipath(ctx, &t, h, 2, sw, c, AUI_PATH_STROKE);
-        break;
-    }
-    case AUI_ICON_CLOSE: {
-        static const float a[] = {4, 4, 12, 12}, b[] = {12, 4, 4, 12};
-        ipath(ctx, &t, a, 2, sw, c, AUI_PATH_STROKE);
-        ipath(ctx, &t, b, 2, sw, c, AUI_PATH_STROKE);
-        break;
-    }
-    case AUI_ICON_PAUSE: {
-        static const float a[] = {4.5f, 3.5f, 6.8f, 3.5f, 6.8f, 12.5f, 4.5f, 12.5f};
-        static const float b[] = {9.2f, 3.5f, 11.5f, 3.5f, 11.5f, 12.5f, 9.2f, 12.5f};
-        ipath(ctx, &t, a, 4, 0, c, AUI_PATH_FILL | AUI_PATH_CLOSED);
-        ipath(ctx, &t, b, 4, 0, c, AUI_PATH_FILL | AUI_PATH_CLOSED);
-        break;
-    }
-    case AUI_ICON_PLAY: {
-        static const float a[] = {5, 3.2f, 13, 8, 5, 12.8f};
-        ipath(ctx, &t, a, 3, 0, c, AUI_PATH_FILL | AUI_PATH_CLOSED);
-        break;
-    }
-    case AUI_ICON_TREE: {
-        static const float trunk[] = {4, 4, 4, 12.5f, 9, 12.5f}, branch[] = {4, 8, 9, 8};
-        ipath(ctx, &t, trunk, 3, sw, c, AUI_PATH_STROKE);
-        ipath(ctx, &t, branch, 2, sw, c, AUI_PATH_STROKE);
-        icircle(ctx, &t, 4, 3.6f, 1.9f, 0, c, AUI_PATH_FILL);
-        icircle(ctx, &t, 11.2f, 8, 1.9f, 0, c, AUI_PATH_FILL);
-        icircle(ctx, &t, 11.2f, 12.5f, 1.9f, 0, c, AUI_PATH_FILL);
-        break;
-    }
-    case AUI_ICON_FOLDER: {
-        static const float a[] = {2, 4.2f, 6.2f, 4.2f, 7.8f, 5.8f, 14, 5.8f, 14, 12.8f, 2, 12.8f};
-        ipath(ctx, &t, a, 6, sw, c, AUI_PATH_STROKE | AUI_PATH_CLOSED);
-        break;
-    }
-    case AUI_ICON_SUN: {
-        int i;
-        icircle(ctx, &t, 8, 8, 3.1f, sw, c, AUI_PATH_STROKE);
-        for (i = 0; i < 8; i++) {
-            float a = AUI_PI * 0.25f * (float)i, ray[4];
-            ray[0] = 8 + 5.2f * aui_cosf(a);
-            ray[1] = 8 + 5.2f * aui_sinf(a);
-            ray[2] = 8 + 6.8f * aui_cosf(a);
-            ray[3] = 8 + 6.8f * aui_sinf(a);
-            ipath(ctx, &t, ray, 2, sw, c, AUI_PATH_STROKE);
-        }
-        break;
-    }
-    case AUI_ICON_MOON: moon(ctx, &t, c); break;
-    case AUI_ICON_CHEVRON_RIGHT: {
-        static const float a[] = {6.2f, 4, 10.2f, 8, 6.2f, 12};
-        ipath(ctx, &t, a, 3, sw, c, AUI_PATH_STROKE);
-        break;
-    }
-    case AUI_ICON_CHEVRON_DOWN: {
-        static const float a[] = {4, 6.2f, 8, 10.2f, 12, 6.2f};
-        ipath(ctx, &t, a, 3, sw, c, AUI_PATH_STROKE);
-        break;
-    }
-    case AUI_ICON_SORT_UP: {
-        static const float a[] = {4.5f, 10.5f, 8, 5.5f, 11.5f, 10.5f};
-        ipath(ctx, &t, a, 3, 0, c, AUI_PATH_FILL | AUI_PATH_CLOSED);
-        break;
-    }
-    case AUI_ICON_SORT_DOWN: {
-        static const float a[] = {4.5f, 5.5f, 11.5f, 5.5f, 8, 10.5f};
-        ipath(ctx, &t, a, 3, 0, c, AUI_PATH_FILL | AUI_PATH_CLOSED);
-        break;
-    }
-    case AUI_ICON_FIT: {
-        static const float a[] = {2.5f, 6, 2.5f, 2.5f, 6, 2.5f}, b[] = {10, 2.5f, 13.5f, 2.5f, 13.5f, 6};
-        static const float cc[] = {13.5f, 10, 13.5f, 13.5f, 10, 13.5f}, d[] = {6, 13.5f, 2.5f, 13.5f, 2.5f, 10};
-        ipath(ctx, &t, a, 3, sw, c, AUI_PATH_STROKE);
-        ipath(ctx, &t, b, 3, sw, c, AUI_PATH_STROKE);
-        ipath(ctx, &t, cc, 3, sw, c, AUI_PATH_STROKE);
-        ipath(ctx, &t, d, 3, sw, c, AUI_PATH_STROKE);
-        break;
-    }
-    case AUI_ICON_ACTUAL: {
-        static const float a[] = {2.5f, 2.5f, 13.5f, 2.5f, 13.5f, 13.5f, 2.5f, 13.5f};
-        static const float b[] = {6, 6, 10, 6, 10, 10, 6, 10};
-        ipath(ctx, &t, a, 4, sw, c, AUI_PATH_STROKE | AUI_PATH_CLOSED);
-        ipath(ctx, &t, b, 4, 0, c, AUI_PATH_FILL | AUI_PATH_CLOSED);
-        break;
-    }
-    case AUI_ICON_FRAME: {
-        static const float a[] = {2.5f, 2.5f, 10.5f, 2.5f, 10.5f, 10.5f, 2.5f, 10.5f};
-        static const float b[] = {5.5f, 5.5f, 13.5f, 5.5f, 13.5f, 13.5f, 5.5f, 13.5f};
-        ipath(ctx, &t, a, 4, sw, c, AUI_PATH_STROKE | AUI_PATH_CLOSED);
-        ipath(ctx, &t, b, 4, sw, fade(c, 0.6f), AUI_PATH_STROKE | AUI_PATH_CLOSED);
-        break;
-    }
-    case AUI_ICON_FILE: {
-        static const float a[] = {3.5f, 2, 9.5f, 2, 12.5f, 5, 12.5f, 14, 3.5f, 14};
-        static const float b[] = {9.5f, 2, 9.5f, 5, 12.5f, 5};
-        ipath(ctx, &t, a, 5, sw, c, AUI_PATH_STROKE | AUI_PATH_CLOSED);
-        ipath(ctx, &t, b, 3, sw, c, AUI_PATH_STROKE);
-        break;
-    }
-    case AUI_ICON_MINIMIZE:
-    case AUI_ICON_MAXIMIZE:
-    case AUI_ICON_RESTORE: window_glyph(ctx, icon, r, c, sw); break;
-    default: break;
-    }
+    if (icon == AUI_ICON_MINIMIZE || icon == AUI_ICON_MAXIMIZE || icon == AUI_ICON_RESTORE)
+        window_glyph(ctx, icon, r, c, sw > 0 ? sw : 1);
+    else
+        aui_icon_draw(ctx, icon, r, c, sw);
 }
 
 /* ------------------------------------------------------------------ buttons, tabs, badges */
@@ -1365,7 +1186,7 @@ int aui_icon_button(aui_ctx *ctx, aui_rect r, int icon, const char *idname, int 
     ir.x = r.x + (r.w - is) * 0.5f;
     ir.y = r.y + (r.h - is) * 0.5f;
     ir.w = ir.h = is;
-    aui_icon(ctx, icon, ir, fg, 1.5f);
+    aui_icon(ctx, icon, ir, fg, 0);
     focus_ring(ctx, id, r, RADIUS);
     return clicked;
 }
@@ -1675,10 +1496,10 @@ int aui_input(aui_ctx *ctx, aui_rect r, aui_input_state *st, const char *placeho
         ir.x = r.x + 9;
         ir.y = r.y + (r.h - 15) * 0.5f;
         ir.w = ir.h = 15;
-        aui_icon(ctx, AUI_ICON_SEARCH, ir, focused ? t->accent : t->muted, 1.5f);
+        aui_icon(ctx, AUI_ICON_SEARCH, ir, focused ? t->accent : t->muted, 0);
         if (st->len) {
             aui_rect cr = aui_inset(clear_r, (clear_r.w - 13) * 0.5f, (clear_r.h - 13) * 0.5f);
-            aui_icon(ctx, AUI_ICON_CLOSE, cr, aui_mouse_in(ctx, clear_r) ? t->ink : t->muted, 1.5f);
+            aui_icon(ctx, AUI_ICON_CLOSE, cr, aui_mouse_in(ctx, clear_r) ? t->ink : t->muted, 0);
         }
     }
     inner_w = S(ctx, inner.w);
@@ -1988,7 +1809,7 @@ int aui_vtable(aui_ctx *ctx, aui_rect r, aui_vtable_state *st, const aui_vtable_
                     ir.x = colx[0] + 6 + ind;
                     ir.y = y + (rh - 14) * 0.5f;
                     ir.w = ir.h = 14;
-                    aui_icon(ctx, info.expanded ? AUI_ICON_CHEVRON_DOWN : AUI_ICON_CHEVRON_RIGHT, ir, t->muted, 1.5f);
+                    aui_icon(ctx, info.expanded ? AUI_ICON_CHEVRON_DOWN : AUI_ICON_CHEVRON_RIGHT, ir, t->muted, 0);
                 }
                 cr.x += ind + 14;
                 cr.w -= ind + 14;

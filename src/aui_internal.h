@@ -70,6 +70,7 @@ static inline int aui_iround(float x) { return (int)aui_floorf(x + 0.5f); }
 /* sin and cos of radians, |error| < 2e-6 on [-pi, pi]; reduced for any finite x */
 float aui_sinf(float x);
 float aui_cosf(float x);
+float aui_atan2f(float y, float x); /* |error| < 1e-6; 0 for (0, 0) */
 #define AUI_PI 3.14159265358979f
 
 /* ------------------------------------------------------------------ pixels */
@@ -350,6 +351,13 @@ struct aui_ctx {
     double build_t0;
     uint32_t frame_no;
 };
+
+/* SVG path data flattened into one PATH command of cl: path units times scale, plus (ox, oy),
+ * physical; flags AUI_PATH_FILL / AUI_PATH_STROKE (0: stroke) */
+void aui_svg_emit(aui_cmd_list *cl, const char *d, float ox, float oy, float scale, float stroke_w, aui_color color,
+                  uint32_t flags);
+const char *aui_icon_svg(int icon); /* the built-in icon's parts, "" for the window controls */
+void aui_icon_draw(aui_ctx *ctx, int icon, aui_rect r, aui_color c, float sw);
 
 /* the window action asked for by the last frame (AUI_WIN_*), cleared; for the platform shells */
 int aui_ctx_take_window_action(aui_ctx *ctx);

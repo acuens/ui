@@ -62,6 +62,41 @@ Interior spans of rectangles are plain fills or constant blends; only the edge a
 pixels go through the SDF row kernel. Square roots use `sqrtss` / `fsqrt` (or Newton steps
 in the pure C99 build): the Linux program needs no `libm`.
 
+### SVG paths, icons and cursors
+
+`aui_svg.c` turns SVG path data into `PATH` commands; nothing new reaches the backend.
+The parser takes every command of the path grammar (`M L H V C S Q T A Z`, absolute and
+relative, implicit repeats, `S` and `T` reflecting the previous control point), numbers
+written compactly (`10-5`, `.5.5`, `1e-3`) and arc flags written as single digits
+(`a2 2 0 014 0`), without `strtod` (so without the locale). A cubic becomes
+`ceil(sqrt(0.75 · M / tol))` segments, a quadratic `ceil(sqrt(0.25 · M / tol))` (`M` the
+largest second difference of the control points, at most 32 segments), an arc is
+converted to its centre form (SVG F.6.5, radii scaled up when they cannot reach the end
+point) and split into steps of `2 · sqrt(2 · tol / r)` radians: with `tol = 0.1` pixel the
+polyline stays within 0.1 pixel of the curve. `Z` is emitted as an explicit closing point,
+so a stroke closes exactly the subpaths that asked for it. Data that breaks the grammar,
+numbers past ±10⁶, a path not starting with a moveto, or a 4097th point end the path
+where it is; the points kept are drawn. `aui_atan2f` (a polynomial, |error| < 10⁻⁶) keeps
+the Linux program free of `libm`.
+
+The 61 icons are one table of names and paths (one string, no pointer to relocate) on a
+24-unit grid inside a 2-unit margin, stroked with round caps and joins; a part prefixed by
+`#` is filled and stroked, by `*` filled. The stroke grows with the icon (1.5 logical
+pixels on a 16-pixel icon, 1.8 on a 24-pixel one). Minimize, maximize and restore are not in the table: they stay on whole pixels.
+
+`aui_cursor.c` describes 12 cursors on a 28-unit canvas the same way — the body, its ink
+outline, a halo or an accent — and `aui_cursor_raster` draws one at `size = clamp(round(28 ·
+scale), 32, 96)` pixels for the warm paper or the ink-black theme into a premultiplied
+BGRA8 or RGBA8 buffer, with its hotspot. Progress and wait take a phase in `[0, 1)`:
+progress turns a 240° clay arc beside the arrow, wait two arcs whose length breathes; 16
+phases make a loop with no jump from the last frame to the first.
+
+The shells make hardware cursors of these pixels once (and again when the scale or the
+theme changes); `aui_cursor` (or `aui_set_cursor` from a widget or the application) says
+which one the frame wants. The 32 animation frames are cursors as well, so a turning
+cursor costs a timer every 50 ms and a cursor change, never a frame of the window.
+`aui_app.system_cursors = 1` keeps the system's cursors.
+
 ## 3. Fonts
 
 `aui_ttf.c` reads `.ttf` and `.ttc` files from the system (memory-mapped, never copied):
@@ -130,6 +165,7 @@ at all.
 | Menus, drops | menu drawn by the UI, `WM_DROPFILES` | menu drawn by the UI, XDND (`text/uri-list`) | menu drawn by the UI, `NSDraggingDestination` |
 | Frame without decorations | `WS_OVERLAPPEDWINDOW` kept; `WM_NCCALCSIZE` gives it all to the client (maximized: the monitor's work area), `WM_NCHITTEST` from `aui_window_hit`, `DwmExtendFrameIntoClientArea` and `DWMWCP_ROUND` | `_MOTIF_WM_HINTS` without decorations; title bar, edges and corners through `_NET_WM_MOVERESIZE`; `_NET_WM_STATE` maximize, `WM_CHANGE_STATE` minimize | titled, transparent title bar, `NSWindowStyleMaskFullSizeContentView`, the three buttons hidden; `performWindowDragWithEvent:`, `zoom:` |
 | System title bar (`decorated`) | `DWMWA_USE_IMMERSIVE_DARK_MODE` follows the theme | `_NET_WM_NAME` (UTF-8) | `NSAppearance` follows the theme |
+| Cursors | 32-bit alpha cursors from a `BITMAPV5HEADER` DIB through `CreateIconIndirect`; `WM_SETCURSOR` answers for the client and for every border and corner hit; `WM_TIMER` (50 ms) turns the animated ones; rebuilt on `WM_DPICHANGED` and on a theme change; `DestroyIcon` at exit | RENDER: a depth-32 pixmap, `RenderCreatePicture` in ARGB32, `RenderCreateCursor`, set with `ChangeWindowAttributes`; the poll timeout turns the animated ones; without RENDER (or a 32-bit format), the cursor font | `NSCursor` from an `NSBitmapImageRep`, an `NSTimer` for the animated ones |
 | Links | KERNEL32, USER32, GDI32, IMM32, SHELL32, DWMAPI, C runtime | `libc.so.6` only, GLIBC ≤ 2.34 | Cocoa, CoreGraphics, libobjc, libSystem |
 
 ### The window, drawn by the UI
@@ -215,4 +251,6 @@ rectangles become scissored partial redraws or are simply ignored.
 At 1920 × 1080 the frame buffer is 7.9 MiB (the shell's), the atlas 1 to 4 MiB, the glyph
 table 192 KiB, the display list about 80 bytes a command (a few hundred KiB for a full
 table), the tile hashes 32 KiB. Font files are mapped: only the pages of the glyphs used
-are resident.
+are resident. The 42 cursors of a window take 42 × size² × 4 bytes in the system (168 KiB
+at 1×, 289 KiB at 1.5×, 515 KiB at 2×; the 16 frames of one animation 64, 110 and 196 KiB);
+the SVG engine needs 32 KiB of stack for its 4096 points.

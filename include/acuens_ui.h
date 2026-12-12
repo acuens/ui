@@ -215,10 +215,17 @@ enum aui_key {
 /* AUI_MOD_CTRL is the shortcut modifier: Ctrl on Windows and Linux, Command on macOS. */
 enum { AUI_MOD_SHIFT = 1, AUI_MOD_CTRL = 2, AUI_MOD_ALT = 4, AUI_MOD_SUPER = 8 };
 enum { AUI_MOUSE_LEFT = 0, AUI_MOUSE_RIGHT = 1, AUI_MOUSE_MIDDLE = 2 };
+/* The pointer shapes: vector drawings of the UI's own, made into the platform's hardware
+ * cursors (aui_app.system_cursors 1: the system's). PROGRESS and WAIT are animated. */
 enum {
     AUI_CURSOR_ARROW = 0, AUI_CURSOR_IBEAM, AUI_CURSOR_HRESIZE, AUI_CURSOR_HAND, AUI_CURSOR_MOVE,
-    AUI_CURSOR_VRESIZE, AUI_CURSOR_NESW, AUI_CURSOR_NWSE /* the window's edges and corners */
+    AUI_CURSOR_VRESIZE, AUI_CURSOR_NESW, AUI_CURSOR_NWSE, /* the window's edges and corners */
+    AUI_CURSOR_CROSSHAIR, AUI_CURSOR_NOT_ALLOWED,
+    AUI_CURSOR_PROGRESS, /* animated: an arrow and a turning clay arc */
+    AUI_CURSOR_WAIT,     /* animated: a turning clay spinner */
+    AUI_CURSOR_COUNT
 };
+#define AUI_CURSOR_FRAMES 16 /* animation frames of PROGRESS and WAIT, 50 ms each */
 
 /* Fed by the platform shells (and by tests) between frames. Positions in physical pixels. */
 void aui_in_mouse_move(aui_ctx *ctx, float x, float y);
@@ -254,6 +261,13 @@ float aui_scale(aui_ctx *ctx);
 aui_vec2 aui_size(aui_ctx *ctx);                      /* logical size of the frame */
 void aui_set_debug_dirty(aui_ctx *ctx, int on);       /* red frames around redrawn regions */
 int aui_cursor(aui_ctx *ctx);                         /* AUI_CURSOR_* wanted by the frame */
+void aui_set_cursor(aui_ctx *ctx, int cursor);        /* a widget or the application asks for one this frame */
+/* Rasterizes one cursor frame (phase in [0, 1) for PROGRESS and WAIT) into size x size
+ * premultiplied pixels (AUI_PIX_BGRA8 or AUI_PIX_RGBA8, cleared first) and gives its
+ * hotspot in pixels. The drawing is on a 28-unit canvas: size = 28 x the scale (32 at least)
+ * matches the UI. */
+void aui_cursor_raster(int cursor, int size, int dark, float phase, int format, uint8_t *out, int *hx, int *hy);
+int aui_cursor_size(float scale);                     /* clamp(round(28 x scale), 32, 96) */
 int aui_ime_rect(aui_ctx *ctx, aui_irect *caret);     /* 1: a text field wants IME at caret (physical) */
 int aui_quit_requested(aui_ctx *ctx);
 void aui_quit(aui_ctx *ctx);
@@ -285,6 +299,12 @@ void aui_draw_rect(aui_ctx *ctx, aui_rect r, float radius, aui_color fill, aui_c
 void aui_draw_rect4(aui_ctx *ctx, aui_rect r, const float radii[4], aui_color fill, aui_color stroke, float stroke_w);
 void aui_draw_line(aui_ctx *ctx, float x0, float y0, float x1, float y1, float width, aui_color c);
 void aui_draw_path(aui_ctx *ctx, const aui_vec2 *pts, int n, float width, aui_color c, uint32_t flags);
+/* Draws SVG path data d, authored on a (0, 0)-(viewbox, viewbox) square, fitted and centred
+ * in r: M L H V C S Q T A Z, absolute and relative, compact forms included; curves flattened
+ * to < 0.1 pixel into one PATH command. flags: AUI_PATH_FILL and / or AUI_PATH_STROKE (0:
+ * stroke); stroke_w logical. Malformed data ends the path where it breaks; at most 4096
+ * points. */
+void aui_svg_path(aui_ctx *ctx, const char *d, float viewbox, aui_rect r, aui_color color, float stroke_w, uint32_t flags);
 
 typedef struct aui_image {
     const uint8_t *pixels; /* RGBA8, straight alpha */
@@ -320,14 +340,30 @@ void aui_flex(aui_rect r, int dir, const float *sizes, int n, float gap, aui_rec
 typedef uint32_t aui_id;
 aui_id aui_id_of(aui_ctx *ctx, const char *s); /* "label##key": only "label" is shown */
 
+/* Built-in icons: SVG paths on a 24 x 24 grid, drawn within its [2, 22] square. */
 enum aui_icon {
     AUI_ICON_SEARCH, AUI_ICON_CLOSE, AUI_ICON_PAUSE, AUI_ICON_PLAY, AUI_ICON_TREE, AUI_ICON_FOLDER,
     AUI_ICON_SUN, AUI_ICON_MOON, AUI_ICON_CHEVRON_RIGHT, AUI_ICON_CHEVRON_DOWN, AUI_ICON_SORT_UP,
     AUI_ICON_SORT_DOWN, AUI_ICON_FIT, AUI_ICON_ACTUAL, AUI_ICON_FRAME, AUI_ICON_FILE,
     AUI_ICON_MINIMIZE, AUI_ICON_MAXIMIZE, AUI_ICON_RESTORE, /* window controls, on whole pixels */
+    /* navigation and layout */
+    AUI_ICON_CHEVRON_LEFT, AUI_ICON_CHEVRON_UP, AUI_ICON_ARROW_LEFT, AUI_ICON_ARROW_RIGHT, AUI_ICON_ARROW_UP,
+    AUI_ICON_ARROW_DOWN, AUI_ICON_MENU, AUI_ICON_MORE_H, AUI_ICON_MORE_V, AUI_ICON_SIDEBAR, AUI_ICON_EXTERNAL,
+    /* system and processes */
+    AUI_ICON_CPU, AUI_ICON_MEMORY, AUI_ICON_NETWORK, AUI_ICON_TERMINAL, AUI_ICON_POWER, AUI_ICON_REFRESH,
+    AUI_ICON_LOCK, AUI_ICON_UNLOCK, AUI_ICON_SETTINGS, AUI_ICON_FILTER, AUI_ICON_PIN, AUI_ICON_INFO,
+    AUI_ICON_WARNING, AUI_ICON_ERROR, AUI_ICON_CHECK,
+    /* images and media */
+    AUI_ICON_ZOOM_IN, AUI_ICON_ZOOM_OUT, AUI_ICON_ROTATE_LEFT, AUI_ICON_ROTATE_RIGHT, AUI_ICON_FULLSCREEN,
+    AUI_ICON_IMAGE, AUI_ICON_VIDEO, AUI_ICON_AUDIO,
+    /* files and editing */
+    AUI_ICON_FOLDER_OPEN, AUI_ICON_COPY, AUI_ICON_TRASH, AUI_ICON_DOWNLOAD, AUI_ICON_UPLOAD, AUI_ICON_PLUS,
+    AUI_ICON_MINUS, AUI_ICON_EYE,
     AUI_ICON_COUNT
 };
+/* stroke_w logical; 0: grows with the icon (1.5 at 16 units, 1.8 at 24) */
 void aui_icon(aui_ctx *ctx, int icon, aui_rect r, aui_color c, float stroke_w);
+const char *aui_icon_name(int icon); /* short ASCII name ("zoom-in"), "" for none */
 
 enum { AUI_BTN_PRIMARY, AUI_BTN_SECONDARY, AUI_BTN_SUBTLE, AUI_BTN_DANGER };
 int aui_button(aui_ctx *ctx, aui_rect r, const char *label, int variant, int disabled);
@@ -459,6 +495,7 @@ typedef struct aui_app {
     void (*on_drop_files)(aui_ctx *ctx, void *user, const char *const *paths, int count);
     int exit_after_frames;          /* > 0: close after that many frames (smoke tests) */
     int decorated;                  /* 0: the UI draws the whole window (default); 1: system frame */
+    int system_cursors;             /* 0: the UI's vector cursors (default); 1: the system's */
 } aui_app;
 
 /* Opens the window and runs until it is closed. Returns 0 after a clean close. */
