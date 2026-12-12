@@ -10,13 +10,14 @@ maximum request length is small (4096 units), so a frame only arrives cut into s
 
 Scenario: abstract socket ":N" with the right cookie; _MOTIF_WM_HINTS asking for no frame; the
 first frame (warm paper page colour and the UI's 1-pixel border checked in the composed pixels); a
-click on the theme button (ink-black page colour); a click on the search field and a key; the
-wheel; the table's context menu drawn by the UI (Escape, then a click on an item); the window's
-edges (resize cursors, _NET_WM_MOVERESIZE), its title bar (move, double click to maximize and
-restore through _NET_WM_STATE) and its minimize and maximize buttons; a resize; WM_DELETE_WINDOW
-and a clean exit. Then a wrong cookie (refused, non-zero exit), and DISPLAY given as a socket path,
-closed with the UI's own close button. With --xvfb, also a run against a real Xvfb ($XVFB_BIN or
-Xvfb on PATH) when one is found.
+click on the theme button (ink-black page colour); a tooltip (none on the button just clicked,
+one on its neighbour after the hover delay, then not a single request while it rests); a click
+on the search field and a key; the wheel; the table's context menu drawn by the UI (Escape,
+then a click on an item); the window's edges (resize cursors, _NET_WM_MOVERESIZE), its title
+bar (move, double click to maximize and restore through _NET_WM_STATE) and its minimize and
+maximize buttons; a resize; WM_DELETE_WINDOW and a clean exit. Then a wrong cookie (refused,
+non-zero exit), and DISPLAY given as a socket path, closed with the UI's own close button. With
+--xvfb, also a run against a real Xvfb ($XVFB_BIN or Xvfb on PATH) when one is found.
 """
 import argparse
 import os
@@ -40,10 +41,13 @@ DARK_PAGE = bytes([0x0E, 0x0D, 0x0B])   # #0b0d0e
 DARK_CANVAS = bytes([0x15, 0x13, 0x11])  # #111315
 LIGHT_BORDER = bytes([177, 188, 194])   # the UI's window border, focused, light theme
 DARK_BORDER = bytes([73, 71, 69])
+DARK_TIP = bytes([34, 32, 30])          # a tooltip card on ink black: mix(canvas, ink, 0.06)
 # the demo's layout at 100 %: the title bar is 52 units high, the window controls are three
 # 42-unit buttons at its right end, then a 9-unit separator, then (8 units in) the theme button
+# and (6 units further) the dirty-region button; a tooltip card spans 48..74 under them
 TITLE_Y = 26
-THEME_DX, MIN_DX, MAX_DX, CLOSE_DX = 159, 105, 63, 21   # centres, from the right edge
+THEME_DX, DIRTY_DX, MIN_DX, MAX_DX, CLOSE_DX = 159, 197, 105, 63, 21   # centres, from the right edge
+TIP_Y = 51
 TABLE_ROW_Y = 66 + 128 + 12 + 34 + 10 + 32 + 2 * 28 + 14  # the table's third row, centre
 CURSOR_GLYPHS = {"sb_h_double_arrow": 108, "bottom_right_corner": 14}
 
@@ -462,6 +466,25 @@ def full_session(demo, listener, display, xauth, cookie, scenario):
             x.run_until(lambda: x.painted > W * H // 2, 20, "repaint after the theme click")
             x.settle()
             check(x.pixel(5, 60) == DARK_PAGE, f"ink-black page colour after the theme button: {x.pixel(5, 60).hex()}")
+            # tooltips: none on the button just clicked, though the pointer rests on it; on its
+            # neighbour one shows after the hover delay, from one wake-up, and then the window
+            # sends nothing at all while it rests
+            check(x.pixel(W - THEME_DX, TIP_Y) != DARK_TIP, "no tooltip on the button just clicked")
+            x.motion(W - DIRTY_DX, TITLE_Y)
+            t0 = time.time()
+            x.run_until(lambda: x.pixel(W - DIRTY_DX, TIP_Y) == DARK_TIP, 10, "the dirty-region button's tooltip")
+            shown = time.time() - t0
+            check(shown >= 0.35, f"the tooltip waited for its hover delay ({shown:.2f} s)")
+            x.settle()
+            before = x.requests
+            t0 = time.time()
+            while time.time() - t0 < 1.5:
+                x.pump(0.1)
+            check(x.requests == before, f"a resting tooltip costs nothing ({x.requests - before} requests in 1.5 s)")
+            x.motion(24, 60)
+            x.run_until(lambda: x.pixel(W - DIRTY_DX, TIP_Y) != DARK_TIP, 10, "the tooltip hidden off the button")
+            x.settle()
+            report["tooltip"] = shown
             # the search field (its caret blinks: no waiting for quiet), a key, then a click on the
             # empty page (not on the window's left edge) takes the focus away
             x.click(100, 223)
@@ -551,7 +574,7 @@ def main():
         rep = full_session(demo, lst, ":%d" % disp, xauth, cookie, True)
         print(f"x11 mock: abstract socket :{disp}, MIT-MAGIC-COOKIE-1 accepted, _MOTIF_WM_HINTS no frame; first frame "
               f"{rep['first frame'][0]} PutImage slices ({rep['first frame'][1]} bytes, largest request {rep['max_put']} <= "
-              f"{MAX_REQ * 4}); theme click, typing, wheel, hover, the UI's context menu (Escape, click), its 1-pixel border, "
+              f"{MAX_REQ * 4}); theme click, tooltip after {rep['tooltip']:.2f} s and 0 requests while it rests, typing, wheel, hover, the UI's context menu (Escape, click), its 1-pixel border, "
               f"edge resize and title bar move (_NET_WM_MOVERESIZE), double click and buttons (_NET_WM_STATE, WM_CHANGE_STATE), "
               f"resize, idle (0 requests), WM_DELETE_WINDOW: clean exit; {rep['requests']} requests, {rep['put_images']} PutImage; "
               f"ignored opcodes {rep['unknown']}")

@@ -26,6 +26,14 @@ const aui_theme *aui_theme_get(aui_ctx *ctx) { return &ctx->theme; }
  * more frame, which the dirty tracker makes free when nothing changed after all. */
 static void follow_up(aui_ctx *ctx) { aui_request_frame(ctx, 0); }
 
+/* hides the tooltip and forgets its target; remembers when one was last on screen (the next
+ * one comes quicker when the pointer slides on from it) */
+static void tip_hide(aui_ctx *ctx) {
+    if (ctx->tip_visible) ctx->tip_last_shown = ctx->time;
+    ctx->tip_visible = 0;
+    ctx->tip_id = 0;
+}
+
 void aui_theme_set_dark(aui_ctx *ctx, int dark) {
     if (ctx->theme.dark != !!dark) follow_up(ctx);
     ctx->theme = dark ? THEME_DARK : THEME_LIGHT;
@@ -152,6 +160,7 @@ aui_ctx *aui_create(void) {
     ctx->menu_pending = -1;
     ctx->menu_hover = -1;
     ctx->menu_press = -1;
+    ctx->tip_last_shown = -1e9;
     ctx->focused_window = 1;
     ctx->mx = ctx->my = -1e6f;
     return ctx;
@@ -181,6 +190,9 @@ void aui_in_mouse_move(aui_ctx *ctx, float x, float y) {
 void aui_in_mouse_button(aui_ctx *ctx, int button, int down) {
     if (button < 0 || button > 2) return;
     if (down && !ctx->down[button]) {
+        /* a press hides the tooltip at once, and it stays away from what was pressed */
+        tip_hide(ctx);
+        ctx->tip_mute_next = 1;
         ctx->pressed[button] = 1;
         if (button == AUI_MOUSE_LEFT) {
             double now = aui_time();
@@ -244,10 +256,12 @@ void aui_in_focus(aui_ctx *ctx, int focused) {
         memset(ctx->down, 0, sizeof ctx->down);
         memset(ctx->key_down, 0, sizeof ctx->key_down);
         ctx->ime[0] = 0;
-        /* a popup menu does not outlive the window's focus, as a system menu would not */
+        /* a popup menu does not outlive the window's focus, as a system menu would not;
+         * neither does a tooltip */
         ctx->menu_open = 0;
         ctx->menu_request = 0;
         ctx->menu_hover = ctx->menu_press = -1;
+        tip_hide(ctx);
     }
 }
 
@@ -360,6 +374,7 @@ void aui_begin(aui_ctx *ctx, int fb_w, int fb_h, float scale, double time) {
     ctx->nfocus = 0;
     ctx->want_frame = -1.0;
     ctx->ndrag_build = ctx->nexcl_build = 0;
+    ctx->tip_hit = 0;
     /* an open popup menu is modal: it takes this frame's keys before any widget sees them */
     ctx->blocked = ctx->menu_open;
     if (ctx->menu_open) menu_keys(ctx);
@@ -386,10 +401,17 @@ void aui_begin(aui_ctx *ctx, int fb_w, int fb_h, float scale, double time) {
 static void draw_menu(aui_ctx *ctx);
 static void menu_layout(aui_ctx *ctx);
 static void draw_frame_border(aui_ctx *ctx);
+static void draw_tooltip(aui_ctx *ctx);
 
 void aui_end(aui_ctx *ctx) {
     int i, menu_was_open = ctx->menu_open;
+    /* the pointer on no tooltip target this frame, or a menu on its way: no tooltip */
+    if (!ctx->tip_hit || ctx->menu_request || ctx->menu_open) tip_hide(ctx);
+    if (!ctx->tip_hit) ctx->tip_mute = 0;
+    ctx->tip_mute_next = 0;
+    /* over everything the widgets drew: the border, then a tooltip, then a popup menu */
     draw_frame_border(ctx);
+    if (!ctx->menu_open && ctx->tip_visible) draw_tooltip(ctx);
     if (ctx->menu_open) draw_menu(ctx);
     if (ctx->menu_request) {
         ctx->menu_open = 1;
@@ -2364,6 +2386,100 @@ static void draw_menu(aui_ctx *ctx) {
     }
 }
 
+/* ------------------------------------------------------------------ tooltip */
+
+/* A small state machine on frame time, without polling: entering a target asks for one frame
+ * when its delay is over; that frame shows the card and asks for nothing more, so a resting
+ * pointer costs no CPU at all. */
+#define TIP_DELAY 0.45      /* seconds of rest before a tooltip shows */
+#define TIP_WARM_DELAY 0.10 /* ... when another one was on screen less than TIP_WARM ago */
+#define TIP_WARM 0.30
+#define TIP_H 26.0f
+#define TIP_PAD 10.0f       /* text from the card's sides */
+#define TIP_GAP 6.0f        /* card from its target, and from the window's edges */
+#define TIP_KEY_GAP 10.0f   /* main text to the shortcut hint */
+#define TIP_KEY_PAD 5.0f    /* hint inside its capsule */
+
+void aui_tooltip(aui_ctx *ctx, aui_rect r, const char *text) {
+    uint32_t rid, id;
+    double elapsed;
+    if (!text || !text[0] || !ctx->mouse_inside || !aui_mouse_in(ctx, r)) return;
+    rid = aui_hash(&r, sizeof r, 0x54495021u) | 1u;
+    id = aui_hash(text, strlen(text), rid) | 1u;
+    ctx->tip_hit = 1;
+    /* a menu, a held button or an unfocused window: nothing, and the target stays quiet
+     * until the pointer leaves it; so does the target of a press */
+    if (ctx->menu_open || ctx->blocked || ctx->down[0] || ctx->down[1] || ctx->down[2] || !ctx->focused_window ||
+        ctx->tip_mute_next) {
+        tip_hide(ctx);
+        ctx->tip_mute = rid;
+        return;
+    }
+    if (rid == ctx->tip_mute) return;
+    ctx->tip_mute = 0;
+    if (id != ctx->tip_id) { /* a new target; trembling inside the same one changes nothing */
+        const char *tab = strchr(text, '\t');
+        int warm = ctx->tip_visible || ctx->time - ctx->tip_last_shown < TIP_WARM;
+        tip_hide(ctx);
+        ctx->tip_id = id;
+        ctx->tip_since = ctx->time;
+        ctx->tip_delay = warm ? TIP_WARM_DELAY : TIP_DELAY;
+        ctx->tip_rect = r;
+        copy_utf8(ctx->tip_text, (int)sizeof ctx->tip_text, text, tab ? (int)(tab - text) : (int)strlen(text));
+        copy_utf8(ctx->tip_key, (int)sizeof ctx->tip_key, tab ? tab + 1 : "", tab ? (int)strlen(tab + 1) : 0);
+    }
+    if (ctx->tip_visible) return; /* shown: no frame asked for, a resting pointer costs nothing */
+    elapsed = ctx->time - ctx->tip_since;
+    if (elapsed + 0.005 >= ctx->tip_delay) {
+        ctx->tip_visible = 1;
+        ctx->tip_last_shown = ctx->time;
+    } else {
+        aui_request_frame(ctx, ctx->tip_delay - elapsed); /* one wake-up, when the delay is over */
+    }
+}
+
+/* below its target, centred; above when there is no room below; kept 6 units inside the window */
+static void draw_tooltip(aui_ctx *ctx) {
+    static const float grow[2] = {3, 1}, drop[2] = {2, 1};
+    static const float a_light[2] = {0.04f, 0.06f}, a_dark[2] = {0.20f, 0.30f};
+    const aui_theme *t = &ctx->theme;
+    aui_vec2 size = aui_size(ctx);
+    aui_rect r = ctx->tip_rect, box, tr;
+    aui_color bg = t->dark ? mix(t->canvas, t->ink, 0.06f) : t->canvas;
+    float main_w = aui_text_width(ctx, ctx->tip_text, -1, UI_SMALL, 0), key_w = 0, w, x, y;
+    int i;
+    if (ctx->tip_key[0]) key_w = aui_text_width(ctx, ctx->tip_key, -1, UI_SMALL, 0) + 2 * TIP_KEY_PAD;
+    w = aui_ceilf(2 * TIP_PAD + main_w + (key_w > 0 ? TIP_KEY_GAP + key_w : 0));
+    x = aui_roundf(r.x + (r.w - w) * 0.5f);
+    y = aui_roundf(r.y + r.h + TIP_GAP);
+    if (y + TIP_H > size.y - TIP_GAP) y = aui_roundf(r.y - TIP_H - TIP_GAP); /* no room below: above */
+    x = AUI_MAX(TIP_GAP, AUI_MIN(x, size.x - TIP_GAP - w));
+    y = AUI_MAX(TIP_GAP, AUI_MIN(y, size.y - TIP_GAP - TIP_H));
+    box.x = x;
+    box.y = y;
+    box.w = w;
+    box.h = TIP_H;
+    ctx->tip_box = box;
+    full_clip(ctx);
+    for (i = 0; i < 2; i++) { /* two soft layers: the menu's shadow, lighter */
+        aui_rect s = aui_inset(box, -grow[i], -grow[i]);
+        s.y += drop[i];
+        aui_draw_rect(ctx, s, 6 + grow[i], fade(t->dark ? AUI_HEX(0x000000) : t->ink, t->dark ? a_dark[i] : a_light[i]), 0, 0);
+    }
+    aui_draw_rect(ctx, box, 6, bg, t->line, 1);
+    tr = aui_inset(box, TIP_PAD, 0);
+    aui_text_box(ctx, tr, ctx->tip_text, UI_SMALL, t->ink, 0);
+    if (key_w > 0) { /* the shortcut hint in a faint capsule, right-aligned */
+        aui_rect k;
+        k.w = key_w;
+        k.h = 18;
+        k.x = tr.x + tr.w - key_w;
+        k.y = box.y + (TIP_H - k.h) * 0.5f;
+        aui_draw_rect(ctx, k, 4, mix(bg, t->ink, t->dark ? 0.08f : 0.05f), 0, 0);
+        aui_text_box(ctx, k, ctx->tip_key, UI_SMALL, t->muted, AUI_TEXT_CENTER);
+    }
+}
+
 /* ------------------------------------------------------------------ window frame */
 
 int aui_window_maximized(aui_ctx *ctx) { return ctx->maximized; }
@@ -2460,6 +2576,7 @@ void aui_window_controls(aui_ctx *ctx, aui_rect *bar) {
         ir.x = b[i].x + (b[i].w - ir.w) * 0.5f;
         ir.y = b[i].y + (b[i].h - ir.h) * 0.5f;
         aui_icon(ctx, icon, ir, fg, 1);
+        aui_tooltip(ctx, b[i], i == 0 ? "最小化" : i == 1 ? (ctx->maximized ? "还原" : "最大化") : "关闭");
         if (hover && ctx->active == id && ctx->released[AUI_MOUSE_LEFT])
             aui_window_action(ctx, i == 0 ? AUI_WIN_MINIMIZE : i == 1 ? (ctx->maximized ? AUI_WIN_RESTORE : AUI_WIN_MAXIMIZE)
                                                                         : AUI_WIN_CLOSE);

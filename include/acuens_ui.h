@@ -403,6 +403,14 @@ void aui_imageview_init(aui_imageview_state *st);
 void aui_imageview(aui_ctx *ctx, aui_rect r, aui_imageview_state *st, const aui_image *levels, int nlevels);
 void aui_imageview_zoom(aui_imageview_state *st, aui_rect r, const aui_image *img, float zoom, float ax, float ay);
 
+/* Tooltip for the logical rectangle r: shown after a short hover delay (~0.45 s, 0.10 s when
+ * another tooltip was just showing) once the pointer rests in r, drawn by the UI over
+ * everything except an open popup menu, and clamped inside the window. text may carry a
+ * shortcut hint after a tab ("Toggle grid\tCtrl+D"). A press, an open menu or the window
+ * losing the focus hides it; once shown it costs no frame at all while the pointer rests.
+ * Call it every frame, after the widget it describes. */
+void aui_tooltip(aui_ctx *ctx, aui_rect r, const char *text);
+
 /* popup menu at the pointer, drawn by the UI on every platform. A label may carry a shortcut
  * hint after a tab ("Copy\tCtrl+C"), shown right-aligned. Mouse, or Up / Down / Enter / Space
  * / Escape; a click outside or the window losing the focus closes it. */

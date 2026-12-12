@@ -9,9 +9,10 @@
                                           artifacts kept one day, release with a separate publish job
     audit.py --privacy .                  personal paths, tokens, keys and e-mail addresses in files,
                                           git objects and commits; commit identity; file modes
-    audit.py --png DIR                    the five snapshots: valid PNG (CRC, zlib, filters decoded
+    audit.py --png DIR                    the six snapshots: valid PNG (CRC, zlib, filters decoded
                                           here), size, theme colours at known pixels, the 1-pixel
-                                          window border, the title bar buttons, the context menu
+                                          window border, the title bar buttons, the context menu,
+                                          the tooltip
 """
 import argparse
 import os
@@ -310,14 +311,15 @@ def png_decode(path):
 
 
 LIGHT = {"page": (0xF1, 0xED, 0xE5), "canvas": (0xFA, 0xF8, 0xF4), "hover": (0xF5, 0xF1, 0xE9), "red": (0xA3, 0x32, 0x1F),
+         "line": (0xDC, 0xD6, 0xCA),
          "border": (194, 188, 177)}  # border: mix(line, muted, 0.28), the focused window's
 DARK = {"page": (0x0B, 0x0D, 0x0E), "canvas": (0x11, 0x13, 0x15), "border": (69, 71, 73)}  # mix(line, muted, 0.35)
 
 
 def audit_png(d):
     themes = {"demo-light.png": LIGHT, "demo-dark.png": DARK, "demo-type.png": LIGHT, "demo-image.png": DARK,
-              "demo-menu.png": LIGHT}
-    cards = ("demo-light.png", "demo-dark.png", "demo-menu.png")  # the overview: a card at (24, 74)
+              "demo-menu.png": LIGHT, "demo-tooltip.png": LIGHT}
+    cards = ("demo-light.png", "demo-dark.png", "demo-menu.png", "demo-tooltip.png")  # the overview: a card at (24, 74)
     sizes, summary = set(), []
     for name, th in themes.items():
         page = th["page"]
@@ -380,10 +382,28 @@ def audit_png(d):
             red = sum(1 for y in range(max(0, top - int(30 * s)), top) for x in range(x0, x0 + run)
                       if tuple(rows[y][x * ch:x * ch + 3]) == th["red"])
             check(red >= 5, f"{name}: the danger item above the hovered one is red ({red} pixels)")
+        if name == "demo-tooltip.png":
+            # the dirty-region button's tooltip, a card right under the title bar button: the
+            # strip of page between the title bar (52) and the cards (66) is the card's canvas,
+            # text is drawn in it, and its outline runs along its bottom edge
+            cx = 1280 - 135 - 8 - 32 - 6 - 16  # the button's centre: controls, gap, theme button, gap, half of it
+            area = [(x, y) for y in range(int(53 * s), int(64 * s)) for x in range(int((cx - 50) * s), int((cx + 50) * s))]
+            canvas = sum(1 for x, y in area if tuple(rows[y][x * ch:x * ch + 3]) == th["canvas"])
+            check(canvas * 4 >= len(area), f"{name}: the tooltip card under the button ({canvas} of {len(area)} pixels canvas)")
+            ink = sum(1 for y in range(int(50 * s), int(72 * s)) for x in range(int((cx - 80) * s), int((cx + 80) * s))
+                      if max(rows[y][x * ch:x * ch + 3]) < 110)
+            check(ink >= 100, f"{name}: the tooltip's text ({ink} ink pixels)")
+            line, outline = th["line"], 0
+            for y in range(int(66 * s), int(80 * s)):
+                n = 0
+                for x in range(int((cx - 120) * s), int((cx + 120) * s)):
+                    n = n + 1 if tuple(rows[y][x * ch:x * ch + 3]) == line else 0
+                    outline = max(outline, n)
+            check(outline >= int(60 * s), f"{name}: the tooltip card's outline ({outline} pixels in a row)")
         summary.append(f"{name} {w}x{h} {len(colours)} colours")
     check(len(sizes) == 1, f"one size for all snapshots: {sizes}")
     print(f"audit png: {', '.join(summary)}; valid PNG (CRC, zlib, filters), theme page and card colours exact, 1-pixel "
-          f"window border, title bar buttons, the context menu's hovered and danger items")
+          f"window border, title bar buttons, the context menu's hovered and danger items, the tooltip's card, text and outline")
 
 
 def main():

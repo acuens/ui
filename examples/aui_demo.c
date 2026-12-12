@@ -4,7 +4,8 @@
  *   aui_demo                    the window: overview and table / typography / image viewport,
  *                               drawn whole by the UI: border, title bar and its buttons too
  *   aui_demo --snapshot DIR     renders demo-light.png, demo-dark.png, demo-type.png,
- *                               demo-image.png and demo-menu.png (the table's context menu)
+ *                               demo-image.png, demo-menu.png (the table's context menu) and
+ *                               demo-tooltip.png (a title bar button's tooltip)
  *                               (1280 x 800 logical at --scale, default 1.5)
  *   aui_demo --bench            timings: 100,000-row table frame, dirty refresh, glyphs,
  *                               SIMD against the scalar reference
@@ -120,6 +121,7 @@ typedef struct demo {
     char dropped[200];
     int snapshot;
     aui_rect table_rect;  /* where the table was drawn last (logical) */
+    aui_rect dirty_rect;  /* the title bar's dirty-region button (logical) */
 } demo;
 
 static demo D;
@@ -427,12 +429,15 @@ static void topbar(aui_ctx *ctx, aui_rect bar) {
         D.dark = !D.dark;
         aui_theme_set_dark(ctx, D.dark);
     }
+    aui_tooltip(ctx, b, D.dark ? "切换到暖纸浅色主题" : "切换到墨黑深色主题");
     aui_cut_right(&r, 6);
     b = aui_cut_right(&r, 32);
+    D.dirty_rect = b;
     if (aui_icon_button(ctx, b, AUI_ICON_FRAME, "dirty", AUI_BTN_SUBTLE, 0, D.debug_dirty)) {
         D.debug_dirty = !D.debug_dirty;
         aui_set_debug_dirty(ctx, D.debug_dirty);
     }
+    aui_tooltip(ctx, b, D.debug_dirty ? "隐藏脏矩形红框\tCtrl+D" : "显示脏矩形红框\tCtrl+D");
     aui_cut_right(&r, 12);
     /* readouts: frames in the last second, frame time, atlas, memory */
     for (i = 0; i < D.nft; i++) fps += now - D.frame_times[i] <= 1.0;
@@ -479,6 +484,7 @@ static void tab_overview(aui_ctx *ctx, aui_rect r) {
         D.paused = !D.paused;
         D.last_sample = aui_time();
     }
+    aui_tooltip(ctx, b, "暂停或继续 60 fps 模拟采样");
     aui_cut_top(&c, 8);
     b = aui_cut_top(&c, 24);
     fmt_int(n1, sizeof n1, NPROC);
@@ -523,6 +529,7 @@ static void tab_overview(aui_ctx *ctx, aui_rect r) {
         rebuild_rows();
         D.table.sel = -1;
     }
+    aui_tooltip(ctx, b, D.filtered ? "搜索时显示平铺结果，清空搜索后可折叠" : "只显示每棵进程树的根");
     aui_cut_right(&row, 8);
     b = aui_cut_right(&row, 92);
     if (aui_button(ctx, b, "全部展开", AUI_BTN_SECONDARY, D.filtered)) {
@@ -530,6 +537,7 @@ static void tab_overview(aui_ctx *ctx, aui_rect r) {
         for (i = 0; i < NPROC; i++) D.p[i].expanded = 1;
         rebuild_rows();
     }
+    aui_tooltip(ctx, b, D.filtered ? "搜索时显示平铺结果，清空搜索后可展开" : "展开全部 10 万个进程");
     aui_cut_top(&r, 10);
     /* drop bar */
     b = aui_cut_bottom(&r, 34);
@@ -680,6 +688,7 @@ static void tab_image(aui_ctx *ctx, aui_rect r) {
     aui_cut_left(&row, 8);
     b = aui_cut_left(&row, 34);
     if (aui_icon_button(ctx, b, AUI_ICON_FIT, "fit-icon", AUI_BTN_SUBTLE, 0, D.view.fit)) D.view.fit = 1;
+    aui_tooltip(ctx, b, "适应窗口大小\tF");
     aui_cut_left(&row, 12);
     snprintf(buf, sizeof buf, "%d × %d RGBA · %d 级 mip · 滚轮以指针为中心缩放 10%%–1600%% · 拖拽平移", D.img[0].w, D.img[0].h, D.nimg);
     aui_text_box(ctx, row, buf, 12, t->muted, AUI_TEXT_ELLIPSIS | AUI_TEXT_TNUM);
@@ -945,9 +954,14 @@ static int off_init(offscreen *o, int w, int h, int format) {
     return o->px ? 0 : -1;
 }
 
+/* frame time: the clock, or for the snapshots a clock of their own, a 60th of a second a
+ * frame, that a snapshot can move on (a tooltip's hover delay) without waiting */
+static double snap_clock;
+static double frame_clock(void) { return snap_clock > 0 ? (snap_clock += 1.0 / 60.0) : aui_time(); }
+
 static void render_frame(aui_ctx *ctx, offscreen *o, float scale) {
     aui_irect rects[32];
-    aui_begin(ctx, o->t.w, o->t.h, scale, aui_time());
+    aui_begin(ctx, o->t.w, o->t.h, scale, frame_clock());
     frame(ctx, NULL);
     aui_end(ctx);
     aui_render(ctx, &o->t, rects, 32);
@@ -974,9 +988,22 @@ static void open_menu(aui_ctx *ctx, offscreen *o, float scale) {
     render_frame(ctx, o, scale);
 }
 
+/* the dirty-region button's tooltip as a user sees it: the menu of the previous snapshot
+ * closed with Escape, then the pointer resting on the button for 0.6 s */
+static void show_tooltip(aui_ctx *ctx, offscreen *o, float scale) {
+    aui_in_key(ctx, AUI_KEY_ESCAPE, 1, 0);
+    aui_in_key(ctx, AUI_KEY_ESCAPE, 0, 0);
+    render_frame(ctx, o, scale);
+    aui_in_mouse_move(ctx, (D.dirty_rect.x + D.dirty_rect.w * 0.5f) * scale, (D.dirty_rect.y + D.dirty_rect.h * 0.5f) * scale);
+    render_frame(ctx, o, scale); /* the pointer arrives */
+    snap_clock += 0.6;
+    render_frame(ctx, o, scale); /* 0.6 s later: the tooltip */
+}
+
 static int snapshot(aui_ctx *ctx, const char *dir, float scale) {
-    static const char *names[] = {"demo-light.png", "demo-dark.png", "demo-type.png", "demo-image.png", "demo-menu.png"};
-    static const int tabs[] = {0, 0, 1, 2, 0}, darks[] = {0, 1, 0, 1, 0};
+    static const char *names[] = {"demo-light.png", "demo-dark.png", "demo-type.png", "demo-image.png", "demo-menu.png",
+                                  "demo-tooltip.png"};
+    static const int tabs[] = {0, 0, 1, 2, 0, 0}, darks[] = {0, 1, 0, 1, 0, 0};
     offscreen o;
     int i, w = (int)(1280 * scale + 0.5f), h = (int)(800 * scale + 0.5f);
     if (aui_make_dir(dir)) {
@@ -989,13 +1016,15 @@ static int snapshot(aui_ctx *ctx, const char *dir, float scale) {
     D.table.sort_col = D.sort_col = 2;
     D.table.sort_desc = D.sort_desc = 1;
     resort();
-    for (i = 0; i < 5; i++) {
+    snap_clock = aui_time();
+    for (i = 0; i < 6; i++) {
         char path[1024];
         size_t len = 0;
         uint8_t *png;
         setup_state(ctx, tabs[i], darks[i]);
         render_frame(ctx, &o, scale);
         if (i == 4) open_menu(ctx, &o, scale);
+        if (i == 5) show_tooltip(ctx, &o, scale);
         render_frame(ctx, &o, scale); /* settled: second frame of the same state */
         png = png_encode(o.px, w, h, w * 4, &len);
         snprintf(path, sizeof path, "%s/%s", dir, names[i]);
@@ -1008,6 +1037,7 @@ static int snapshot(aui_ctx *ctx, const char *dir, float scale) {
         printf("snapshot %s  %d x %d  %lu bytes\n", path, w, h, (unsigned long)len);
         free(png);
     }
+    snap_clock = 0; /* the clock again */
     free(o.px);
     return 0;
 }

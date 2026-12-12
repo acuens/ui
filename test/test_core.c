@@ -10,7 +10,9 @@
  *   the image command's defined bytes; the virtual table, text editing with multi-byte
  *   characters, IME composition, the image viewport (fractional wheel zoom), the popup menu
  *   drawn by the UI (mouse, keyboard, danger items, shortcut hints, edges, focus loss,
- *   modality), the window frame's hit regions, border and buttons, focus traversal, atlas
+ *   modality), tooltips (hover delay with one wake-up and none once shown, warm hover,
+ *   hidden by a press, a menu, focus loss or leaving, kept inside the window, the hint after a
+ *   tab), the window frame's hit regions, border and buttons, focus traversal, atlas
  *   eviction; on Linux, X11 wire encoding.
  *
  *   test_core [--fuzz N]     N malformed vectors per seed font (default 400)
@@ -1455,6 +1457,125 @@ static void test_window(aui_ctx *ctx) {
     window_frame(ctx, 800, 600, 1.0f, NULL);
 }
 
+/* tooltip targets: two neighbours, the top-right corner, the bottom edge (synthetic glyphs A, O) */
+static const aui_rect TIP_A = {100, 10, 32, 32}, TIP_B = {140, 10, 32, 32}, TIP_C = {758, 0, 42, 52}, TIP_D = {100, 570, 80, 30};
+
+static void tip_frame(aui_ctx *ctx, double t) {
+    aui_begin(ctx, 800, 600, 1.0f, t);
+    aui_tooltip(ctx, TIP_A, "OAOA\tAO");
+    aui_tooltip(ctx, TIP_B, "AOAO");
+    aui_tooltip(ctx, TIP_C, "AAAAAAAAAAAAAAAAAAAA");
+    aui_tooltip(ctx, TIP_D, "OOOO");
+    aui_tooltip(ctx, TIP_A, ""); /* no text: no tooltip, and no harm to the one above */
+    aui_tooltip(ctx, TIP_A, NULL);
+    aui_end(ctx);
+}
+
+static void tip_at(aui_ctx *ctx, aui_rect r) { aui_in_mouse_move(ctx, r.x + r.w * 0.5f, r.y + r.h * 0.5f); }
+
+static void test_tooltip(aui_ctx *ctx) {
+    const aui_theme *t = aui_theme_get(ctx);
+    double now = aui_time();
+    float nf;
+    uint32_t i;
+    int card = 0, hint = 0;
+    aui_rect box;
+    aui_in_mouse_move(ctx, 400, 300);
+    tip_frame(ctx, now - 0.2);
+    CHECK(!ctx->tip_visible && !ctx->tip_id, "no tooltip off the targets");
+    /* cold: the pointer arrived 0.1 s ago (and trembles a little): nothing yet, one wake-up
+     * asked for the rest of the 0.45 s; at 0.5 s it shows and asks for nothing more */
+    tip_at(ctx, TIP_A);
+    tip_frame(ctx, now - 0.10);
+    aui_in_mouse_move(ctx, 118, 27);
+    tip_frame(ctx, now);
+    nf = (float)aui_next_frame(ctx);
+    CHECK(!ctx->tip_visible && nf > 0.30f && nf <= 0.351f, "hovered 0.1 s: hidden, next frame in %.3f s", (double)nf);
+    tip_frame(ctx, now + 0.40);
+    CHECK(ctx->tip_visible && aui_next_frame(ctx) < 0, "hovered 0.5 s: shown, and no frame asked for while it rests");
+    tip_frame(ctx, now + 2.0);
+    CHECK(ctx->tip_visible && aui_next_frame(ctx) < 0, "resting: still shown, still no frame asked for");
+    CHECK(!strcmp(ctx->tip_text, "OAOA") && !strcmp(ctx->tip_key, "AO"), "text and shortcut hint split at the tab");
+    box = ctx->tip_box;
+    CHECK(box.y == 10 + 32 + 6 && box.h == 26 && aui_absf(box.x + box.w * 0.5f - 116) <= 1, "under its target, centred (%.0f, %.0f)",
+          (double)box.x, (double)box.y);
+    CHECK(box.w >= 20 + aui_text_width(ctx, "OAOA", -1, 12, 0) + 10 + aui_text_width(ctx, "AO", -1, 12, 0), "wide enough for both texts");
+    for (i = 0; i < ctx->cl.count; i++) {
+        const aui_cmd *c = &ctx->cl.cmds[i];
+        if (c->type == AUI_CMD_RECT && c->u.rect.x == box.x && c->u.rect.y == box.y && c->u.rect.w == box.w && c->u.rect.r[0] == 6 &&
+            c->u.rect.fill == t->canvas && c->u.rect.stroke == t->line)
+            card++;
+        if (c->type == AUI_CMD_GLYPH && c->u.glyph.color == t->muted) hint++;
+    }
+    CHECK(card == 1 && hint >= 2, "the card (radius 6, canvas, line) and the muted hint (%d, %d)", card, hint);
+    /* warm: sliding on to the neighbour, its tooltip comes after 0.10 s */
+    tip_at(ctx, TIP_B);
+    tip_frame(ctx, now + 2.05);
+    CHECK(!ctx->tip_visible && ctx->tip_delay == 0.10 && aui_absf((float)(ctx->want_frame - ctx->time) - 0.10f) < 1e-4f,
+          "the neighbour: hidden for its 0.10 s");
+    tip_frame(ctx, now + 2.10);
+    CHECK(!ctx->tip_visible, "neighbour at 0.05 s: hidden");
+    tip_frame(ctx, now + 2.16);
+    CHECK(ctx->tip_visible && !strcmp(ctx->tip_text, "AOAO") && !ctx->tip_key[0], "neighbour at 0.11 s: shown");
+    /* leaving every target hides it at once; back 0.5 s later the delay is the cold one */
+    aui_in_mouse_move(ctx, 400, 300);
+    tip_frame(ctx, now + 2.2);
+    CHECK(!ctx->tip_visible && !ctx->tip_id, "off the targets: hidden at once");
+    tip_at(ctx, TIP_A);
+    tip_frame(ctx, now + 2.7);
+    CHECK(!ctx->tip_visible && ctx->tip_delay == 0.45, "back after 0.5 s: the cold delay again");
+    tip_frame(ctx, now + 3.2);
+    CHECK(ctx->tip_visible, "shown again");
+    /* a press hides it at once, and the pressed target stays quiet until the pointer leaves */
+    aui_in_mouse_button(ctx, AUI_MOUSE_LEFT, 1);
+    CHECK(!ctx->tip_visible, "a press hides it at once");
+    tip_frame(ctx, now + 3.3);
+    aui_in_mouse_button(ctx, AUI_MOUSE_LEFT, 0);
+    tip_frame(ctx, now + 3.4);
+    tip_frame(ctx, now + 5.0);
+    CHECK(!ctx->tip_visible && aui_next_frame(ctx) < 0, "after the click, none on the clicked target, no wake-up either");
+    tip_at(ctx, TIP_B);
+    tip_frame(ctx, now + 5.1);
+    tip_frame(ctx, now + 5.6);
+    CHECK(ctx->tip_visible, "another target after the click: shown");
+    /* an open popup menu hides it */
+    aui_begin(ctx, 800, 600, 1.0f, now + 5.7);
+    aui_tooltip(ctx, TIP_B, "AOAO");
+    aui_popup_menu(ctx, MENU5, 5);
+    aui_end(ctx);
+    CHECK(!ctx->tip_visible && ctx->menu_open, "a popup menu hides it");
+    tip_frame(ctx, now + 6.5);
+    CHECK(!ctx->tip_visible, "none while the menu is open");
+    key(ctx, AUI_KEY_ESCAPE);
+    tip_frame(ctx, now + 6.6);
+    /* the window losing the focus hides it */
+    tip_at(ctx, TIP_A);
+    tip_frame(ctx, now + 7.0);
+    tip_frame(ctx, now + 7.5);
+    CHECK(ctx->tip_visible, "shown before the focus goes");
+    aui_in_focus(ctx, 0);
+    CHECK(!ctx->tip_visible && !ctx->tip_id, "losing the focus hides it at once");
+    tip_frame(ctx, now + 8.5);
+    CHECK(!ctx->tip_visible, "none while unfocused");
+    aui_in_focus(ctx, 1);
+    /* the top-right corner: pushed left, 6 units from the edge; the bottom edge: flipped up */
+    tip_at(ctx, TIP_C);
+    tip_frame(ctx, now + 9.0);
+    tip_frame(ctx, now + 9.5);
+    box = ctx->tip_box;
+    CHECK(ctx->tip_visible && box.x + box.w == 800 - 6 && box.x >= 6 && box.y == 52 + 6, "top-right: kept 6 units in (%.0f + %.0f)",
+          (double)box.x, (double)box.w);
+    tip_at(ctx, TIP_D);
+    tip_frame(ctx, now + 10.0);
+    tip_frame(ctx, now + 10.5);
+    box = ctx->tip_box;
+    CHECK(ctx->tip_visible && box.y == 570 - 26 - 6 && box.y + box.h <= 600 - 6, "bottom edge: above its target (%.0f)", (double)box.y);
+    /* the pointer leaving the window hides it */
+    aui_in_mouse_leave(ctx);
+    tip_frame(ctx, now + 10.6);
+    CHECK(!ctx->tip_visible && !ctx->tip_id, "the pointer out of the window: hidden");
+}
+
 /* the image command's every byte is defined: two frames of the same image hash the same */
 static void test_image_hash(void) {
     static uint8_t px[8 * 8 * 4];
@@ -1604,6 +1725,7 @@ int main(int argc, char **argv) {
     test_menu_focus(ctx);
     test_menu(ctx);
     test_window(ctx);
+    test_tooltip(ctx);
     aui_destroy(ctx);
     test_image_hash();
     free(f.p);

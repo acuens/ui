@@ -69,8 +69,10 @@ compiler() {
 
 is_clang() {
     local defs
-    # read whole before matching: no `| grep -q` under pipefail
-    defs=$("$1" -dM -E -x c /dev/null 2>/dev/null || true)
+    # read whole before matching: no `| grep -q` under pipefail. The empty input comes from
+    # the shell's redirection, not from a /dev/null argument: with MSYS2_ARG_CONV_EXCL="*" a
+    # native Windows compiler would get the literal path and fail
+    defs=$("$1" -dM -E -x c - </dev/null 2>/dev/null || true)
     case $defs in *__clang__*) return 0 ;; *) return 1 ;; esac
 }
 

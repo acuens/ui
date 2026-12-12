@@ -113,9 +113,10 @@ whole frame (size or scale changes do this automatically). With the debug switch
 redrawn rectangles get a red frame, itself redrawn by the next frame.
 
 Frames are built only on input or when something asked for one (`aui_request_frame`:
-animations, caret blinking, smooth scrolling). Widgets that change state ask for one more
-frame, because widgets drawn earlier in the same frame used the old state; that frame is
-free when nothing changed. A static window takes no CPU at all.
+animations, caret blinking, smooth scrolling, the end of a tooltip's hover delay). Widgets
+that change state ask for one more frame, because widgets drawn earlier in the same frame
+used the old state; that frame is free when nothing changed. A static window takes no CPU
+at all.
 
 ## 5. Platform shells
 
@@ -133,9 +134,9 @@ free when nothing changed. A static window takes no CPU at all.
 
 ### The window, drawn by the UI
 
-Nothing on screen is the system's: popup menus and, unless `aui_app.decorated` asks for the
-system frame, the window's border, title bar and buttons are display list commands like
-everything else.
+Nothing on screen is the system's: popup menus, tooltips and, unless `aui_app.decorated`
+asks for the system frame, the window's border, title bar and buttons are display list
+commands like everything else.
 
 * **Popup menus.** `aui_popup_menu` opens a card at the pointer, flipped to its other side or
   pushed inwards to stay 6 units inside the window; three soft shadow layers, 30-unit
@@ -143,6 +144,17 @@ everything else.
   items skipped. Open, it is modal: at `aui_begin` it takes the frame's keys (Up, Down,
   Enter, Space, Escape) before any widget sees them, it blocks the widgets under it, sets
   the pointer's shape, and closes on a click outside or when the window loses the focus.
+* **Tooltips.** `aui_tooltip(r, text)`, called after the widget it describes, keeps one
+  target, the hash of its rectangle and text. Entering it notes the frame time and asks for
+  a single frame when the delay is over (0.45 s; 0.10 s when a tooltip was on screen less
+  than 0.30 s ago, so sliding along a row of icons answers at once); trembling inside it
+  changes nothing; the frame past the delay shows the card and asks for nothing more, so a
+  resting pointer costs no frame, no raster, no request. A frame with no target hit, a
+  press (the pressed target then stays quiet until the pointer leaves it), an open or
+  opening menu, a held button, an unfocused window or the pointer leaving the window hide
+  it. The card goes under its target, centred, or above it when there is no room, and stays
+  6 units inside the window; two shadow layers, 6-unit radius, 26 units high, the hint after
+  a tab in a faint capsule. `aui_end` draws it over the widgets and the border, under a menu.
 * **Hit regions.** During a frame the application declares its title bar
   (`aui_window_drag_rect`); buttons, icon buttons, tabs and text fields inside it exclude
   themselves, `aui_window_controls` excludes its buttons, `aui_window_exclude_rect` anything
@@ -154,8 +166,8 @@ everything else.
 * **Frame.** `aui_end` draws the 1-pixel border as four 1-pixel strips, so that dirty regions
   inside the window never include it, focused or not in two colours, none when maximized;
   `aui_window_controls` draws minimize, maximize or restore (on whole pixels at any scale)
-  and close, and asks the shell for the action (`aui_window_action`), which the shell
-  carries out after the frame.
+  and close, each with its tooltip, and asks the shell for the action
+  (`aui_window_action`), which the shell carries out after the frame.
 
 The X11 shell speaks the wire protocol itself: `DISPLAY` as `:N`, `unix:N` or a socket
 path, `/tmp/.X11-unix/XN` then the abstract namespace, MIT-MAGIC-COOKIE-1 from

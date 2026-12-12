@@ -305,6 +305,18 @@ struct aui_ctx {
     aui_rect menu_box;                   /* logical: where it is drawn */
     int menu_result, menu_pending;
 
+    /* tooltip: one target at a time, (rectangle, text) hashed into tip_id */
+    uint32_t tip_id;                     /* target the pointer rests on, 0: none */
+    uint32_t tip_mute;                   /* rectangle hash a press muted until the pointer leaves it */
+    int tip_mute_next;                   /* a press this frame: mute the target under it */
+    int tip_hit;                         /* this frame, the pointer was on a tooltip target */
+    int tip_visible;
+    double tip_since, tip_delay;         /* hover start (frame time) and the delay for this target */
+    double tip_last_shown;               /* last time a tooltip was on screen */
+    aui_rect tip_rect;                   /* logical: the target */
+    aui_rect tip_box;                    /* logical: the card, where it was drawn last */
+    char tip_text[128], tip_key[32];     /* text before the tab, shortcut hint after it */
+
     /* window frame: drawn by the UI unless decorated; hit regions in physical pixels, built
      * during a frame and committed by aui_end for the shell's hit tests between frames */
     int decorated, maximized, win_action;
