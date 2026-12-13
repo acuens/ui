@@ -45,7 +45,7 @@ jobs:
       - name: Tests (unit, pure C99, ASan + UBSan, self-test, snapshots, X11 wire protocol)
         run: ./build.sh test
 
-      - name: Benchmark (shared runners: informative)
+      - name: Benchmark (shared runners, informative)
         continue-on-error: true
         run: ./build.sh demo-bench
 
@@ -92,7 +92,7 @@ jobs:
       - name: Tests (unit, pure C99, self-test, snapshots)
         run: ./build.sh test
 
-      - name: Benchmark (shared runners: informative)
+      - name: Benchmark (shared runners, informative)
         continue-on-error: true
         run: ./build.sh demo-bench
 

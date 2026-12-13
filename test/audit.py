@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Static audit gates of acuens/ui (./build.sh audit). Standard library only.
+"""Static audit gates of acuens/ui (./build.sh audit). Standard library only (PyYAML, where
+installed, also parses the workflows).
 
     audit.py --source .                   pure C99 core: public header, the five primitives, no
                                           third-party or platform libraries, no _GNU_SOURCE, no
                                           libm, no global -mavx2, no native popup menu, compiler
                                           flags, Bash 3.2 rules, LF line endings
-    audit.py --workflows .github/workflows   started only by hand, pinned actions, runners,
+    audit.py --workflows .github/workflows   YAML syntax, started only by hand, pinned actions, runners,
                                           artifacts kept one day, release with a separate publish job
     audit.py --privacy .                  personal paths, tokens, keys and e-mail addresses in files,
                                           git objects and commits; commit identity; file modes
@@ -153,11 +154,167 @@ PINS = {
     "actions/attest-build-provenance": "4d101475d8b20a2381f78447822ac1eab6504dd8",
 }
 
+# GitHub reads a workflow with a YAML parser and, on a syntax error, rejects the whole file: the
+# run fails with no job. The errors a single line can hold are caught here, line by line, for
+# the YAML the workflows use (block mappings and sequences; plain, quoted and block scalars; flow
+# collections on one line). Comments and the lines of block scalars (| and >) are skipped.
+#   ": " or a final ":" inside an unquoted value   mapping values are not allowed in this context
+#   an unquoted value starting with an indicator   !tag &anchor *alias % @ ` , ] } and "- " "? " ": "
+#   a quote or a flow collection left open, a bad block scalar header, a tab outside a comment or block scalar
+#   a line indented under a value on the line above: a plain value goes on there, with the ": " rule
+# The structure (indentation, a mapping mixed with a sequence) needs a parser: PyYAML, if installed.
+YAML_KEY = re.compile(r":(?=[ \t]|$)")  # the colon of "key: value" and of "key:"
+YAML_COMMENT = re.compile(r"[ \t]#")  # where a comment starts after a plain scalar
+YAML_BLOCK = re.compile(r"[|>](?:[1-9][+-]?|[+-][1-9]?)?(?:[ \t]+#.*)?")
+# The check is tried on these first, so that it cannot pass by finding nothing: (text, the lines
+# it must report). Where PyYAML is installed, it must reject exactly the samples with errors.
+YAML_SAMPLES = [
+    ("- name: Benchmark (shared runners, informative)\n  run: a\n", []),
+    ("- name: Benchmark (shared runners: informative)\n", [1]),
+    ("name: ends with a colon:\n", [1]),
+    ("a: 'b: c'\nd: \"e: f\" # g: h\ni: j # k: l\nm: c:d\n", []),
+    ("run: |\n  echo a: b\n\n  - x: y: z\nnext: a: b\n", [5]),
+    ("- |\n  a: b\n- >-\n  c: d\n", []),
+    ("if: !cancelled()\nx: *alias\ny: @z\n", [1, 2, 3]),
+    ("a: 'b\nc: [d, e\nf: |x\n", [1, 2, 3]),
+    ("needs: [tag, build]\npermissions: {}\next: ''\n", []),
+    ("\tname: a\nb: c\t# d\ne: f # g\th\n# i\tj\n", [1, 2]),
+    ("on: x\n  workflow_dispatch:\n", [2]),
+    ("a: 'b'\n  c: d\ne: [f]\n  g\n", [2, 4]),
+    ("a: b\n  c d\n  - e [f] !g\n", []),
+    ("a: b\n  c: d\n", [2]),
+    ("- e\n  f\n- g\n", []),
+]
+
+
+def yaml_quoted_end(s):
+    """The index after the quoted scalar that starts s, or -1 if it does not close on the line."""
+    q, i = s[0], 1
+    while i < len(s):
+        if q == '"' and s[i] == "\\":
+            i += 2
+        elif s[i] == q and q == "'" and s[i + 1:i + 2] == "'":
+            i += 2
+        elif s[i] == q:
+            return i + 1
+        else:
+            i += 1
+    return -1
+
+
+def yaml_value_error(v):
+    """What is wrong with the value v (after "key:" or "- "), or None."""
+    v = v.strip(" \t")
+    if not v or v[0] == "#":
+        return None
+    if v[0] in "\"'":
+        end = yaml_quoted_end(v)
+        if end < 0:
+            return "a quoted value that does not close on its line"
+        rest = v[end:]
+        if rest.strip(" \t") and not re.match(r"[ \t]+#", rest):
+            return f"text after the quoted value: {rest.strip()!r}"
+        return None
+    if v[0] in "|>":
+        return None if YAML_BLOCK.fullmatch(v) else f"a bad block scalar header {v!r}"
+    text = YAML_COMMENT.split(v, 1)[0].rstrip(" \t")
+    if v[0] in "[{":
+        close = "]" if v[0] == "[" else "}"
+        if not text.endswith(close) or text.count(v[0]) != text.count(close):
+            return "a flow collection that does not close on its line"
+        return None
+    if v[0] in ",]}&*!%@`" or re.match(r"[-?:](?:[ \t]|$)", v):
+        return f"the unquoted value {text!r} starts with the indicator {v[0]!r} (quote it)"
+    return yaml_plain_error(text)
+
+
+def yaml_plain_error(text):
+    """The error in text, part of an unquoted value with its comment removed, or None."""
+    if YAML_KEY.search(text):
+        return (f"': ' or a final ':' inside the unquoted value {text!r}: mapping values are not allowed in this "
+                f"context (quote the value or drop the colon)")
+    return None
+
+
+def yaml_errors(text):
+    """The syntax errors of a workflow, as (line, what)."""
+    errors, block = [], None  # block: inside a block scalar, whose lines are indented more than this
+    under = None  # (column, quoted) of the value on the line above: a line indented more belongs to it
+    for n, line in enumerate(text.split("\n"), 1):
+        body = line.lstrip(" ")
+        col = len(line) - len(body)
+        if block is not None:
+            if not body.strip(" \t") or col > block:
+                continue
+            block = None
+        m = re.search(r"(?:^|[ \t])#", body)  # YAML parsers differ on tabs: spaces only, but in comments
+        if "\t" in body[:m.end() - 1 if m else len(body)]:
+            errors.append((n, "a tab outside a comment or block scalar"))
+            continue
+        if not body or body[0] == "#":
+            continue
+        if under is not None and col > under[0]:
+            # a quoted value or a flow collection ends on its line; a plain value may go on, and its
+            # next line is then part of it: the same rules apply ("key: a" over "  b: c" is an error)
+            err = ("a line indented under a quoted value or flow collection" if under[1] else
+                   yaml_plain_error(YAML_COMMENT.split(body, 1)[0].rstrip(" \t")))
+            if err:
+                errors.append((n, f"{err} (the line goes on with the value above)"))
+            continue
+        under = None
+        dash = -1  # the column of the last "- " of the line
+        while body == "-" or body.startswith(("- ", "-\t")):
+            rest = body[1:].lstrip(" \t")
+            dash, col, body = col, col + len(body) - len(rest), rest
+        if not body or body[0] == "#":
+            continue
+        value, owner = body, dash  # owner: the column a block scalar's lines must exceed
+        if body[0] in "\"'":
+            end = yaml_quoted_end(body)
+            after = body[end:].lstrip(" \t") if end > 0 else ""
+            if YAML_KEY.match(after):
+                value, owner = after[1:], col
+        elif body[0] not in "[{":
+            m = YAML_KEY.search(YAML_COMMENT.split(body, 1)[0])
+            if m:
+                value, owner = body[m.end():], col
+        v = value.strip(" \t")
+        err = yaml_value_error(v)
+        if err:
+            errors.append((n, err))
+        elif v[:1] in ("|", ">"):
+            block = owner
+        elif v and v[0] != "#":
+            under = (owner, v[0] in "\"'[{")
+    return errors
+
 
 def audit_workflows(d):
     ci = open(os.path.join(d, "ci.yml"), encoding="utf-8").read()
     rel = open(os.path.join(d, "release.yml"), encoding="utf-8").read()
+    try:
+        import yaml  # optional: where PyYAML is installed, it parses the workflows too
+    except ImportError:
+        yaml = None
+    for text, lines in YAML_SAMPLES:
+        got = [n for n, _ in yaml_errors(text)]
+        check(got == lines, f"the YAML check on {text!r} reports lines {got}, not {lines}")
+        if yaml is not None:
+            try:
+                yaml.safe_load(text)
+                rejected = False
+            except yaml.YAMLError:
+                rejected = True
+            check(rejected == bool(lines), f"PyYAML {'rejects' if rejected else 'accepts'} {text!r}")
     for name, y in (("ci.yml", ci), ("release.yml", rel)):
+        errs = yaml_errors(y)
+        check(not errs, f"{name}: YAML syntax: " + "; ".join(f"line {n}: {e}" for n, e in errs))
+        if yaml is not None:
+            try:
+                doc = yaml.safe_load(y)
+            except yaml.YAMLError as e:
+                check(False, f"{name}: PyYAML: {e}")
+            check(isinstance(doc, dict) and isinstance(doc.get("jobs"), dict), f"{name}: PyYAML reads a mapping with jobs")
         on = re.search(r"^on:\n((?:[ \t].*\n|\n)*?)^\S", y, re.M)
         check(on is not None, f"{name}: an on: block")
         triggers = re.findall(r"^  (\w[\w-]*):", on.group(1), re.M)
@@ -191,7 +348,9 @@ def audit_workflows(d):
         check(f in rel, f"release asset {f}")
     for k in ('"name"', '"version"', '"tag"', '"commit"', '"license"', '"homepage"', '"repository"', '"artifacts"'):
         check(k in rel, f"acuens-release.json field {k}")
-    print("audit workflows: ci.yml and release.yml start only by hand (workflow_dispatch), actions pinned to the agreed "
+    print(f"audit workflows: ci.yml and release.yml are valid YAML (checked line by line, the check tried on "
+          f"{len(YAML_SAMPLES)} samples first; PyYAML {'parses them too' if yaml else 'is not installed, not used'}), "
+          "start only by hand (workflow_dispatch), actions pinned to the agreed "
           "commits, ubuntu-24.04 / macos-26 / windows-latest, artifacts kept 1 day, dry-run release with a separate "
           "publish job, SLSA attestation v4.2.2 and acuens-release.json")
 
