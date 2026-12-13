@@ -20,7 +20,14 @@
  *   32, 48 and 64 px in both themes (hotspot, light rim and dark body, a soft black shadow
  *   that fades out inside the image, clear background, premultiplied, BGRA = RGBA), the 48
  *   frames of progress and wait (all different, the loop closing as smoothly as it runs, a
- *   fading clay comet) and the frame for a clock; on Linux, X11 wire encoding.
+ *   fading clay comet) and the frame for a clock; colour glyphs of a synthetic COLR (versions
+ *   0 and 1) and CPAL font (layers by binary search, palette colours times the text's alpha,
+ *   the text-colour layer on top, U+FE0F and U+FE0E, zero-width characters, layers too big
+ *   for the atlas as PATHs, hostile counts, offsets, layer glyphs and palette indices, cut
+ *   tables) and of the system's colour font; multi-line rich text (whole words, CJK breaks
+ *   and kinsoku, '\n' and paragraph gaps, kept and dropped spaces, alignment, strong,
+ *   highlight and code spans, escapes, unclosed markers, 3000 random strings drawn as
+ *   measured and within max_w); on Linux, X11 wire encoding.
  *
  *   test_core [--fuzz N]     N malformed vectors per seed font (default 400)
  */
@@ -104,6 +111,8 @@ static void u16(buf *b, unsigned v) { u8(b, v >> 8); u8(b, v & 0xFF); }
 static void u32(buf *b, uint32_t v) { u16(b, v >> 16); u16(b, v & 0xFFFF); }
 static void pad4(buf *b) { while (b->n & 3) u8(b, 0); }
 static void set16(buf *b, size_t at, unsigned v) { b->p[at] = (uint8_t)(v >> 8); b->p[at + 1] = (uint8_t)v; }
+static uint32_t be16_of(const uint8_t *p) { return (uint32_t)p[0] << 8 | p[1]; }
+static uint32_t be32_of(const uint8_t *p) { return be16_of(p) << 16 | be16_of(p + 2); }
 
 /* glyph 0 box with a hole, 1 square, 2 circle of off-curve points, 3 compound, 4 cyclic,
  * 5 blank, 6 huge, 7 square for U+1F600 */
@@ -162,14 +171,39 @@ static void build_glyphs(buf *glyf, uint32_t *loca) {
     loca[8] = (uint32_t)glyf->n;
 }
 
-/* one face whose table offsets start at base; loca_long: 32-bit loca */
-static void build_face(buf *f, uint32_t base, const char *family, int loca_long) {
-    enum { NT = 9 };
-    static const char *tags[NT] = {"OS/2", "cmap", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "name"};
+/* colour glyphs of the COLR face: base glyph 2 ('O') is one blue circle, base glyph 7
+ * (U+1F600) a red square under a circle in the text's colour (palette index 0xFFFF) */
+#define RED 0xE03020FFu
+#define BLUE 0x1060D0FFu
+
+/* one face whose table offsets start at base; loca_long: 32-bit loca; colr: COLR and CPAL
+ * tables too, COLR version colr - 1 (version 1: the version 0 header and records, then the
+ * five offsets of version 1, all 0) */
+static void build_face(buf *f, uint32_t base, const char *family, int loca_long, int colr) {
+    enum { NT = 11 };
+    static const char *tags[NT] = {"OS/2", "cmap", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "name", "COLR", "CPAL"};
+    static const int plain[] = {0, 1, 2, 3, 4, 5, 6, 7, 8}, coloured[] = {9, 10, 0, 1, 2, 3, 4, 5, 6, 7, 8}; /* tag order */
+    const int *order = colr ? coloured : plain;
+    int nt = colr ? NT : NT - 2;
     buf t[NT];
     uint32_t loca[9], off;
     int i, k;
     memset(t, 0, sizeof t);
+    if (colr) {
+        unsigned version = (unsigned)colr - 1, hdr = version ? 34 : 14;
+        u16(&t[9], version); u16(&t[9], 2); u32(&t[9], hdr); u32(&t[9], hdr + 12); u16(&t[9], 3);
+        for (i = 0; version && i < 5; i++) u32(&t[9], 0);
+        u16(&t[9], 2); u16(&t[9], 0); u16(&t[9], 1); /* base glyph records, by glyph id */
+        u16(&t[9], 7); u16(&t[9], 1); u16(&t[9], 2);
+        u16(&t[9], 2); u16(&t[9], 1);                 /* layer records: glyph, palette index */
+        u16(&t[9], 1); u16(&t[9], 0);
+        u16(&t[9], 2); u16(&t[9], 0xFFFF);
+        /* palette 0: 2 entries from record 1; record 0 belongs to no palette */
+        u16(&t[10], 0); u16(&t[10], 2); u16(&t[10], 1); u16(&t[10], 3); u32(&t[10], 14); u16(&t[10], 1);
+        u8(&t[10], 0x33); u8(&t[10], 0x22); u8(&t[10], 0x11); u8(&t[10], 0xFF);
+        u8(&t[10], 0x20); u8(&t[10], 0x30); u8(&t[10], 0xE0); u8(&t[10], 0xFF); /* BGRA: RED */
+        u8(&t[10], 0xD0); u8(&t[10], 0x60); u8(&t[10], 0x10); u8(&t[10], 0xFF); /* BLUE */
+    }
     build_glyphs(&t[2], loca);
     /* OS/2 (version 4, typo metrics used) */
     u16(&t[0], 4);
@@ -178,27 +212,29 @@ static void build_face(buf *f, uint32_t base, const char *family, int loca_long)
     set16(&t[0], 68, 800);     /* sTypoAscender */
     set16(&t[0], 70, 0x10000 - 200); /* sTypoDescender */
     set16(&t[0], 72, 100);     /* sTypoLineGap */
-    /* cmap: (3,1) format 4 and (3,10) format 12 */
+    /* cmap: (3,1) format 4 and (3,10) format 12; U+FE0F has a visible glyph (a square), which
+     * the text engine must never draw: a variation selector takes no room */
     {
-        static const unsigned cps[] = {' ', 'A', 'H', 'O', 'X', 0xC7};
-        static const unsigned gids[] = {5, 1, 6, 2, 4, 3};
+        enum { NCP = 7 };
+        static const unsigned cps[NCP] = {' ', 'A', 'H', 'O', 'X', 0xC7, 0xFE0F};
+        static const unsigned gids[NCP] = {5, 1, 6, 2, 4, 3, 1};
         buf *c = &t[1];
-        int nseg = 7;
+        int nseg = NCP + 1;
         u16(c, 0); u16(c, 2);
         u16(c, 3); u16(c, 1); u32(c, 20);
         u16(c, 3); u16(c, 10); u32(c, 20 + 16 + nseg * 8);
         u16(c, 4); u16(c, (unsigned)(16 + nseg * 8)); u16(c, 0);
-        u16(c, (unsigned)nseg * 2); u16(c, 8); u16(c, 2); u16(c, (unsigned)nseg * 2 - 8);
-        for (i = 0; i < 6; i++) u16(c, cps[i]);
+        u16(c, (unsigned)nseg * 2); u16(c, 16); u16(c, 3); u16(c, (unsigned)nseg * 2 - 16);
+        for (i = 0; i < NCP; i++) u16(c, cps[i]);
         u16(c, 0xFFFF);
         u16(c, 0);
-        for (i = 0; i < 6; i++) u16(c, cps[i]);
+        for (i = 0; i < NCP; i++) u16(c, cps[i]);
         u16(c, 0xFFFF);
-        for (i = 0; i < 6; i++) u16(c, (gids[i] - cps[i]) & 0xFFFF);
+        for (i = 0; i < NCP; i++) u16(c, (gids[i] - cps[i]) & 0xFFFF);
         u16(c, 1);
-        for (i = 0; i < 7; i++) u16(c, 0);
-        u16(c, 12); u16(c, 0); u32(c, 16 + 12 * 7); u32(c, 0); u32(c, 7);
-        for (i = 0; i < 6; i++) { u32(c, cps[i]); u32(c, cps[i]); u32(c, gids[i]); }
+        for (i = 0; i < nseg; i++) u16(c, 0);
+        u16(c, 12); u16(c, 0); u32(c, 16 + 12 * (NCP + 1)); u32(c, 0); u32(c, NCP + 1);
+        for (i = 0; i < NCP; i++) { u32(c, cps[i]); u32(c, cps[i]); u32(c, gids[i]); }
         u32(c, 0x1F600); u32(c, 0x1F600); u32(c, 7);
     }
     /* head */
@@ -228,29 +264,50 @@ static void build_face(buf *f, uint32_t base, const char *family, int loca_long)
         u16(&t[8], 3); u16(&t[8], 1); u16(&t[8], 0x409); u16(&t[8], 1); u16(&t[8], (unsigned)(l * 2)); u16(&t[8], 0);
         for (i = 0; i < (int)l; i++) u16(&t[8], (unsigned char)family[i]);
     }
-    /* directory */
-    u32(f, 0x00010000); u16(f, NT); u16(f, 128); u16(f, 3); u16(f, NT * 16 - 128);
-    off = base + 12 + NT * 16;
-    for (i = 0; i < NT; i++) {
-        put(f, tags[i], 4);
-        u32(f, 0);
-        u32(f, off);
-        u32(f, (uint32_t)t[i].n);
-        off += (uint32_t)((t[i].n + 3) & ~(size_t)3);
+    /* directory, tags in order; the data in table order, COLR and CPAL last (a cut file loses
+     * them first and still opens) */
+    {
+        uint32_t at[NT];
+        off = base + 12 + (uint32_t)nt * 16;
+        for (i = 0; i < nt; i++) {
+            at[i] = off;
+            off += (uint32_t)((t[i].n + 3) & ~(size_t)3);
+        }
+        u32(f, 0x00010000); u16(f, (unsigned)nt); u16(f, 128); u16(f, 3); u16(f, (unsigned)nt * 16 - 128);
+        for (k = 0; k < nt; k++) {
+            i = order[k];
+            put(f, tags[i], 4);
+            u32(f, 0);
+            u32(f, at[i]);
+            u32(f, (uint32_t)t[i].n);
+        }
     }
-    for (i = 0; i < NT; i++) {
+    for (i = 0; i < nt; i++) {
         put(f, t[i].p, t[i].n);
         pad4(f);
-        free(t[i].p);
     }
-    (void)k;
+    for (i = 0; i < NT; i++) free(t[i].p);
 }
 
 static buf make_ttf(int loca_long) {
     buf f;
     memset(&f, 0, sizeof f);
-    build_face(&f, 0, "AuiTest", loca_long);
+    build_face(&f, 0, "AuiTest", loca_long, 0);
     return f;
+}
+
+static buf make_colr(int colr) { /* colr: COLR version + 1 */
+    buf f;
+    memset(&f, 0, sizeof f);
+    build_face(&f, 0, "AuiColour", 1, colr);
+    return f;
+}
+
+static uint32_t table_at(const buf *f, const char *tag) { /* offset of a table of a single face */
+    uint32_t i, n = be16_of(f->p + 4);
+    for (i = 0; i < n; i++)
+        if (!memcmp(f->p + 12 + 16 * i, tag, 4)) return be32_of(f->p + 12 + 16 * i + 8);
+    return 0;
 }
 
 static buf make_ttc(void) {
@@ -258,8 +315,8 @@ static buf make_ttc(void) {
     memset(&f, 0, sizeof f);
     memset(&a, 0, sizeof a);
     memset(&b, 0, sizeof b);
-    build_face(&a, 20, "AuiTest", 1);
-    build_face(&b, 20 + (uint32_t)a.n, "AuiTest Two", 0);
+    build_face(&a, 20, "AuiTest", 1, 0);
+    build_face(&b, 20 + (uint32_t)a.n, "AuiTest Two", 0, 0);
     put(&f, "ttcf", 4);
     u32(&f, 0x00010000);
     u32(&f, 2);
@@ -355,7 +412,7 @@ static void test_font(void) {
 
 /* ------------------------------------------------------------------ fuzzing */
 
-static long fuzz_vectors, fuzz_opened;
+static long fuzz_vectors, fuzz_opened, fuzz_colr, fuzz_bad_layers;
 
 static void exercise(const uint8_t *d, size_t n, aui_scratch *s) {
     static const uint32_t cps[] = {'A', 'O', 0xC7, 'X', 'H', ' ', 0x6C38, 0x1F600, 0x10FFFF, 0xFFFF, 0};
@@ -367,9 +424,15 @@ static void exercise(const uint8_t *d, size_t n, aui_scratch *s) {
         size_t k;
         if (aui_ttf_open(&f, d, n, face, NULL)) continue;
         fuzz_opened++;
+        fuzz_colr += f.colr != 0;
         for (k = 0; k < sizeof cps / sizeof cps[0]; k++) aui_ttf_glyph(&f, cps[k]);
+        aui_ttf_colr_layers(&f, 0xFFFF, NULL, AUI_COLR_LAYERS);
         for (g = 0; g < (uint32_t)AUI_MIN(f.nglyphs, 24); g++) {
             aui_glyph_bitmap bm;
+            aui_colr_layer l[AUI_COLR_LAYERS];
+            int nl = aui_ttf_colr_layers(&f, g, l, AUI_COLR_LAYERS), q;
+            for (q = 0; q < nl; q++) /* every layer a glyph of the font */
+                if (l[q].gid >= (uint32_t)f.nglyphs) fuzz_bad_layers++;
             aui_ttf_advance(&f, g);
             if (!aui_ttf_raster(&f, g, 16, 0.25f, &bm, s)) free(bm.a8);
             if (!aui_ttf_raster(&f, g, 300, 0, &bm, s)) free(bm.a8);
@@ -428,16 +491,88 @@ static void fuzz_seed(const uint8_t *seed, size_t n, int count, aui_scratch *s) 
     }
 }
 
+/* a hostile COLR / CPAL: one field of the colour face set to v, then every glyph's layers
+ * asked for; want: the layers glyph gid must have then (-1: any count, no crash) */
+static int colr_vector(const buf *seed, uint32_t at, int width, uint32_t v, uint32_t gid, int want, aui_scratch *s) {
+    uint8_t *d = malloc(seed->n);
+    aui_font f;
+    aui_colr_layer l[AUI_COLR_LAYERS];
+    int got = -2, ok;
+    memcpy(d, seed->p, seed->n);
+    if (width == 4) {
+        d[at] = (uint8_t)(v >> 24);
+        d[at + 1] = (uint8_t)(v >> 16);
+        d[at + 2] = (uint8_t)(v >> 8);
+        d[at + 3] = (uint8_t)v;
+    } else {
+        d[at] = (uint8_t)(v >> 8);
+        d[at + 1] = (uint8_t)v;
+    }
+    if (!aui_ttf_open(&f, d, seed->n, 0, NULL)) got = aui_ttf_colr_layers(&f, gid, l, AUI_COLR_LAYERS);
+    exercise(d, seed->n, s);
+    free(d);
+    fuzz_vectors++;
+    ok = want < 0 || got == want;
+    return ok;
+}
+
 static void test_fuzz(int count) {
     aui_scratch s;
-    buf a = make_ttf(1), b = make_ttf(0), c = make_ttc();
+    buf a = make_ttf(1), b = make_ttf(0), c = make_ttc(), e = make_colr(1), e1 = make_colr(2);
     char paths[8][AUI_PATH_MAX];
-    int n, i, seeds = 3;
+    int n, i, seeds = 5, bad = 0;
     memset(&s, 0, sizeof s);
     rng = 0xC0FFEEu;
     fuzz_seed(a.p, a.n, count, &s);
     fuzz_seed(b.p, b.n, count, &s);
     fuzz_seed(c.p, c.n, count, &s);
+    fuzz_seed(e.p, e.n, count, &s);
+    fuzz_seed(e1.p, e1.n, count, &s);
+    /* targeted COLR / CPAL vectors: each broken field makes U+1F600's glyph plain (0 layers) */
+    {
+        uint32_t co = table_at(&e, "COLR"), cp = table_at(&e, "CPAL"), lay = co + 14 + 12;
+        bad += !colr_vector(&e, co + 2, 2, 0xFFFF, 7, 0, &s);       /* numBaseGlyphRecords past the table */
+        bad += !colr_vector(&e, co + 4, 4, 0xFFFFFFF0u, 7, 0, &s);  /* baseGlyphRecordsOffset */
+        bad += !colr_vector(&e, co + 8, 4, 0xFFFFFFF0u, 7, 0, &s);  /* layerRecordsOffset */
+        bad += !colr_vector(&e, co + 12, 2, 0xFFFF, 7, 0, &s);      /* numLayerRecords past the table */
+        bad += !colr_vector(&e, co + 14 + 6 + 4, 2, 0xFFFF, 7, 0, &s); /* glyph 7's numLayers: 65535 */
+        bad += !colr_vector(&e, co + 14 + 6 + 2, 2, 0xFFFE, 7, 0, &s); /* glyph 7's firstLayerIndex */
+        bad += !colr_vector(&e, lay + 4, 2, 0xFFFF, 7, 0, &s);      /* a layer glyph >= the glyph count */
+        bad += !colr_vector(&e, lay + 4, 2, 8, 7, 0, &s);           /* the first glyph past the font */
+        bad += !colr_vector(&e, lay + 6, 2, 2, 7, 0, &s);           /* a palette index past the palette */
+        bad += !colr_vector(&e, lay + 6, 2, 0xFFFE, 7, 0, &s);
+        bad += !colr_vector(&e, co, 2, 7, 7, 0, &s);                /* an unknown COLR version */
+        bad += !colr_vector(&e, cp, 2, 9, 7, 0, &s);                /* an unknown CPAL version */
+        bad += !colr_vector(&e, cp + 2, 2, 0xFFFF, 7, 0, &s);       /* numPaletteEntries past the records */
+        bad += !colr_vector(&e, cp + 4, 2, 0, 7, 0, &s);            /* no palette */
+        bad += !colr_vector(&e, cp + 6, 2, 0xFFFF, 7, 0, &s);       /* numColorRecords past the table */
+        bad += !colr_vector(&e, cp + 8, 4, 0xFFFFFFF0u, 7, 0, &s);  /* colorRecordsArrayOffset */
+        bad += !colr_vector(&e, cp + 12, 2, 0xFFFF, 7, 0, &s);      /* palette 0's first colour index */
+        bad += !colr_vector(&e, co + 14, 2, 9, 7, -1, &s);          /* base records out of order: any answer */
+        bad += !colr_vector(&e, lay + 6, 2, 1, 7, 2, &s);           /* still valid: blue instead of red */
+        /* fields that still point inside their tables, but past the records they count */
+        bad += !colr_vector(&e, co + 12, 2, 1, 7, 0, &s);           /* numLayerRecords 1: glyph 7's layers 1..2 are none */
+        bad += !colr_vector(&e, cp + 2, 2, 1, 2, 0, &s);            /* numPaletteEntries 1: glyph 2's index 1 is none */
+        bad += !colr_vector(&e, cp + 2, 2, 1, 7, 2, &s);            /* ... while glyph 7 (index 0 and 0xFFFF) still draws */
+        /* the directory's lengths cut short: COLR (entry 0) and CPAL (entry 1) */
+        bad += !colr_vector(&e, 12 + 12, 4, 13, 7, 0, &s);          /* no room for the header */
+        bad += !colr_vector(&e, 12 + 12, 4, 14 + 11, 7, 0, &s);     /* base records cut */
+        bad += !colr_vector(&e, 12 + 12, 4, 14 + 12 + 11, 7, 0, &s); /* layer records cut */
+        bad += !colr_vector(&e, 12 + 16 + 12, 4, 13, 7, 0, &s);
+        bad += !colr_vector(&e, 12 + 16 + 12, 4, 14 + 7, 7, 0, &s); /* colour records cut */
+        for (i = 1; i <= 38; i++) { /* the file cut inside CPAL (22 bytes, then 2 of padding) and COLR, its
+                                     * last tables: the font opens, plain */
+            size_t len = e.n - 2 - (size_t)i * 2;
+            uint8_t *d = malloc(len);
+            aui_font f;
+            memcpy(d, e.p, len);
+            if (aui_ttf_open(&f, d, len, 0, NULL) || f.colr) bad++;
+            exercise(d, len, &s);
+            free(d);
+            fuzz_vectors++;
+        }
+    }
+    CHECK(!bad, "hostile COLR / CPAL fields: no colour, no read outside the tables (%d wrong)", bad);
     /* targeted vectors: hostile counts and offsets in the directory, loca and glyphs */
     {
         static const size_t spots[] = {4, 5, 12 + 8, 12 + 12, 12 + 16 * 2 + 12, 12 + 16 * 6 + 8};
@@ -462,12 +597,16 @@ static void test_fuzz(int count) {
         }
         aui_plat_unmap(&m);
     }
-    printf("fuzz: %ld malformed font vectors from %d seed fonts (%ld opened and exercised): no crash\n", fuzz_vectors,
-           seeds, fuzz_opened);
+    printf("fuzz: %ld malformed font vectors from %d seed fonts (%ld opened and exercised, %ld with colour tables): no crash\n",
+           fuzz_vectors, seeds, fuzz_opened, fuzz_colr);
     CHECK(fuzz_vectors >= 200, "at least 200 malformed vectors (%ld)", fuzz_vectors);
+    CHECK(fuzz_colr >= count / 2 && !fuzz_bad_layers, "malformed colour fonts opened (%ld), every layer a glyph of its font (%ld not)",
+          fuzz_colr, fuzz_bad_layers);
     free(a.p);
     free(b.p);
     free(c.p);
+    free(e.p);
+    free(e1.p);
     aui_scratch_free(&s);
 }
 
@@ -1982,6 +2121,356 @@ static void test_atlas(void) {
     free(f.p);
 }
 
+/* ------------------------------------------------------------------ colour glyphs (COLR / CPAL) */
+
+#define GREEN 0x00A040FFu
+
+static void render_white(aui_ctx *ctx, uint8_t *px, int w, int h) { /* the last frame on white */
+    aui_target t;
+    aui_atlas_view av = aui_atlas(ctx);
+    aui_irect all;
+    t.pixels = px;
+    t.w = w;
+    t.h = h;
+    t.stride = w * 4;
+    t.format = AUI_PIX_RGBA8;
+    all.x = all.y = 0;
+    all.w = w;
+    all.h = h;
+    memset(px, 255, (size_t)w * (size_t)h * 4);
+    aui_raster(&t, aui_cmds(ctx), &av, all);
+}
+
+static int near_rgb(const uint8_t *px, int w, int x, int y, aui_color c) {
+    const uint8_t *p = px + ((size_t)y * (size_t)w + (size_t)x) * 4;
+    return abs(p[0] - (int)(c >> 24)) <= 3 && abs(p[1] - (int)((c >> 16) & 0xFF)) <= 3 && abs(p[2] - (int)((c >> 8) & 0xFF)) <= 3;
+}
+
+static int cmds_of(aui_ctx *ctx, uint32_t type, aui_color color) { /* of the last frame; color 0: any */
+    const aui_cmd_list *cl = aui_cmds(ctx);
+    uint32_t i;
+    int n = 0;
+    for (i = 0; i < cl->count; i++) {
+        const aui_cmd *c = &cl->cmds[i];
+        aui_color k = type == AUI_CMD_GLYPH ? c->u.glyph.color : type == AUI_CMD_PATH ? c->u.path.color : c->u.rect.fill;
+        if (c->type == type && (!color || k == color)) n++;
+    }
+    return n;
+}
+
+static void text_frame(aui_ctx *ctx, int w, int h, const char *s, float size, aui_color c) {
+    aui_begin(ctx, w, h, 1.0f, T += 0.016);
+    aui_text(ctx, 10, 10, s, -1, size, c, 0);
+    aui_end(ctx);
+}
+
+static void test_colr(void) {
+    buf plain = make_ttf(1), v0 = make_colr(1), v1 = make_colr(2), v2 = make_colr(3);
+    aui_font f;
+    aui_colr_layer l[AUI_COLR_LAYERS];
+    uint8_t *px = malloc(400 * 300 * 4);
+    aui_ctx *ctx;
+    int k, n;
+    CHECK(!aui_ttf_open(&f, plain.p, plain.n, 0, NULL) && !f.colr && !aui_ttf_colr_layers(&f, 7, l, 64),
+          "a font without COLR: no colour layers");
+    for (k = 0; k < 2; k++) {
+        buf *b = k ? &v1 : &v0;
+        int r = aui_ttf_open(&f, b->p, b->n, 0, NULL);
+        CHECK(r == 0 && f.colr && f.cpal && f.colr_nbases == 2 && f.colr_nlayers == 3 && f.cpal_entries == 2,
+              "COLR version %d and CPAL read (%d)", k, r);
+        n = aui_ttf_colr_layers(&f, 7, l, AUI_COLR_LAYERS);
+        CHECK(n == 2 && l[0].gid == 1 && l[0].color == RED && !l[0].use_fg && l[1].gid == 2 && l[1].use_fg,
+              "COLR v%d: U+1F600 is a red square under a circle in the text colour (%d layers, %08X)", k, n, n > 0 ? l[0].color : 0);
+        n = aui_ttf_colr_layers(&f, 2, l, AUI_COLR_LAYERS);
+        CHECK(n == 1 && l[0].gid == 2 && l[0].color == BLUE && !l[0].use_fg, "COLR v%d: the first base record (binary search)", k);
+        CHECK(!aui_ttf_colr_layers(&f, 0, l, 64) && !aui_ttf_colr_layers(&f, 1, l, 64) && !aui_ttf_colr_layers(&f, 5, l, 64),
+              "glyphs without a base record: no layers");
+        CHECK(!aui_ttf_colr_layers(&f, 8, l, 64) && !aui_ttf_colr_layers(&f, 0xFFFF, l, 64), "glyph ids past the font: no layers");
+        CHECK(aui_ttf_colr_layers(&f, 7, NULL, 64) == 2 && aui_ttf_colr_layers(&f, 7, l, 1) == 1 && !aui_ttf_colr_layers(&f, 7, l, 0),
+              "counting without output; at most max layers");
+    }
+    CHECK(!aui_ttf_open(&f, v2.p, v2.n, 0, NULL) && !f.colr && !aui_ttf_colr_layers(&f, 7, l, 64),
+          "COLR version 2: the font opens, without colour");
+    /* a plain font first, the colour font second */
+    ctx = aui_create();
+    ctx->decorated = 1;
+    aui_font_add_memory(ctx, AUI_FONT_UI, plain.p, plain.n, 0, "plain");
+    aui_font_add_memory(ctx, AUI_FONT_UI, v0.p, v0.n, 0, "colour");
+    /* "A" from the plain font; U+1F600, an emoji by default, from the colour font: at 40 px
+     * 'A' is the square x 14..46, the emoji's square x 54..86 under a circle of radius 15
+     * around (70, 30) */
+    text_frame(ctx, 400, 300, "A\xF0\x9F\x98\x80", 40, GREEN);
+    CHECK(cmds_of(ctx, AUI_CMD_GLYPH, 0) == 3 && cmds_of(ctx, AUI_CMD_GLYPH, RED) == 1 && cmds_of(ctx, AUI_CMD_GLYPH, GREEN) == 2,
+          "A in the text colour, the emoji in two layers: red and the text colour (%d glyphs)", cmds_of(ctx, AUI_CMD_GLYPH, 0));
+    render_white(ctx, px, 400, 300);
+    CHECK(near_rgb(px, 400, 56, 16, RED) && near_rgb(px, 400, 84, 44, RED), "the red layer at the emoji's corners");
+    CHECK(near_rgb(px, 400, 70, 30, GREEN), "the text-colour layer on top, in the middle");
+    CHECK(near_rgb(px, 400, 16, 16, GREEN) && near_rgb(px, 400, 30, 30, GREEN), "the plain font's A untouched by colour");
+    /* half-transparent text: palette colours take its alpha */
+    text_frame(ctx, 400, 300, "A\xF0\x9F\x98\x80", 40, AUI_ALPHA(GREEN, 0x80));
+    CHECK(cmds_of(ctx, AUI_CMD_GLYPH, AUI_ALPHA(RED, 0x80)) == 1 && cmds_of(ctx, AUI_CMD_GLYPH, AUI_ALPHA(GREEN, 0x80)) == 2,
+          "a palette colour times the text's alpha");
+    /* variation selectors: 'O' is text by default (the plain font's), an emoji with U+FE0F */
+    text_frame(ctx, 400, 300, "O", 40, GREEN);
+    CHECK(cmds_of(ctx, AUI_CMD_GLYPH, GREEN) == 1 && !cmds_of(ctx, AUI_CMD_GLYPH, BLUE), "O alone: the first font, plain");
+    text_frame(ctx, 400, 300, "O\xEF\xB8\x8F", 40, GREEN);
+    CHECK(cmds_of(ctx, AUI_CMD_GLYPH, 0) == 1 && cmds_of(ctx, AUI_CMD_GLYPH, BLUE) == 1, "O + U+FE0F: the colour font's blue layer");
+    text_frame(ctx, 400, 300, "\xF0\x9F\x98\x80\xEF\xB8\x8E", 40, GREEN);
+    CHECK(cmds_of(ctx, AUI_CMD_GLYPH, 0) == 1 && cmds_of(ctx, AUI_CMD_GLYPH, GREEN) == 1, "U+1F600 + U+FE0E: text, one glyph");
+    /* zero-width characters: no glyph (U+FE0F maps to a square in both fonts), no .notdef, no advance */
+    text_frame(ctx, 400, 300, "A\xEF\xB8\x8F\xEF\xB8\x8E\xE2\x80\x8D\xE2\x81\xA0\xEF\xBB\xBF", 40, GREEN);
+    CHECK(cmds_of(ctx, AUI_CMD_GLYPH, 0) == 1, "U+FE0F, U+FE0E, ZWJ, word joiner, BOM: nothing drawn (%d glyphs)",
+          cmds_of(ctx, AUI_CMD_GLYPH, 0));
+    CHECK(aui_text_width(ctx, "A\xEF\xB8\x8F", -1, 40, 0) == 40 && aui_text_width(ctx, "\xEF\xB8\x8E\xE2\x80\x8D" "A", -1, 40, 0) == 40,
+          "variation selectors and joiners advance 0");
+    CHECK(aui_text_measure(ctx, "A\xEF\xB8\x8F\xE2\x80\x8D", 40, 0, 0, NULL).w == 40, "... in the multi-line layout too");
+    /* too big for the atlas: each layer a PATH in its colour */
+    text_frame(ctx, 400, 300, "\xF0\x9F\x98\x80", 200, GREEN);
+    CHECK(cmds_of(ctx, AUI_CMD_PATH, RED) == 1 && cmds_of(ctx, AUI_CMD_PATH, GREEN) == 1 && !cmds_of(ctx, AUI_CMD_GLYPH, 0),
+          "a 200 px emoji: two PATH layers");
+    aui_destroy(ctx);
+    /* the colour font alone: U+FE0E draws its base glyph plain, in aui_text and aui_text_wrap */
+    ctx = aui_create();
+    ctx->decorated = 1;
+    aui_font_add_memory(ctx, AUI_FONT_UI, v0.p, v0.n, 0, "colour");
+    text_frame(ctx, 400, 300, "\xF0\x9F\x98\x80\xEF\xB8\x8E", 40, GREEN);
+    n = cmds_of(ctx, AUI_CMD_GLYPH, GREEN);
+    text_frame(ctx, 400, 300, "\xF0\x9F\x98\x80", 40, GREEN);
+    CHECK(n == 1 && cmds_of(ctx, AUI_CMD_GLYPH, 0) == 2, "colour font alone: U+FE0E plain (%d glyph), without it two layers", n);
+    aui_begin(ctx, 400, 300, 1.0f, T += 0.016);
+    aui_text_wrap(ctx, 10, 10, 200, "\xF0\x9F\x98\x80 \xF0\x9F\x98\x80\xEF\xB8\x8E", 40, GREEN, AUI_TEXT_RICH, NULL);
+    aui_end(ctx);
+    CHECK(cmds_of(ctx, AUI_CMD_GLYPH, RED) == 1 && cmds_of(ctx, AUI_CMD_GLYPH, GREEN) == 2,
+          "aui_text_wrap: the emoji in colour, the one with U+FE0E plain");
+    aui_destroy(ctx);
+    free(px);
+    free(plain.p);
+    free(v0.p);
+    free(v1.p);
+    free(v2.p);
+}
+
+/* a colour font of the system (Segoe UI Emoji on Windows), if there is one: rocket and fire in
+ * several layers, drawn in several hues */
+static void test_system_colr(void) {
+    static char paths[16][AUI_PATH_MAX];
+    int n = aui_plat_font_candidates(AUI_FONT_UI, paths, 16), i, found = 0;
+    for (i = 0; i < n && !found; i++) {
+        aui_mapped m;
+        aui_font f;
+        if (aui_plat_map(paths[i], &m)) continue;
+        if (!aui_ttf_open(&f, m.data, m.size, 0, NULL) && f.colr) {
+            aui_colr_layer l[AUI_COLR_LAYERS];
+            int nr = aui_ttf_colr_layers(&f, aui_ttf_glyph(&f, 0x1F680), l, AUI_COLR_LAYERS);
+            int nf = aui_ttf_colr_layers(&f, aui_ttf_glyph(&f, 0x1F525), l, AUI_COLR_LAYERS), hue[12] = {0}, hues = 0, sat = 0, k;
+            aui_ctx *ctx = aui_create();
+            uint8_t *px = malloc(200 * 100 * 4);
+            ctx->decorated = 1;
+            aui_font_add_memory(ctx, AUI_FONT_UI, m.data, m.size, 0, "colour");
+            text_frame(ctx, 200, 100, "\xF0\x9F\x9A\x80\xF0\x9F\x94\xA5", 64, 0x000000FFu);
+            render_white(ctx, px, 200, 100);
+            for (k = 0; k < 200 * 100; k++) { /* hue of the saturated pixels, in 12 bins */
+                int r = px[k * 4], g = px[k * 4 + 1], b = px[k * 4 + 2], mx = AUI_MAX(r, AUI_MAX(g, b)), mn = AUI_MIN(r, AUI_MIN(g, b));
+                float h, d = (float)(mx - mn);
+                if (mx - mn < 60) continue;
+                sat++;
+                h = mx == r ? (float)(g - b) / d : mx == g ? 2.0f + (float)(b - r) / d : 4.0f + (float)(r - g) / d;
+                if (h < 0) h += 6.0f;
+                hue[(int)(h * 2.0f) % 12]++;
+            }
+            for (k = 0; k < 12; k++) hues += hue[k] >= 20;
+            {
+                const char *base = paths[i], *c;
+                for (c = paths[i]; *c; c++)
+                    if (*c == '/' || *c == '\\') base = c + 1;
+                printf("system colour font: %s (%s): U+1F680 %d layers, U+1F525 %d layers; at 64 px %d saturated pixels in %d hues\n",
+                       f.info.family, base, nr, nf, sat, hues);
+            }
+            CHECK(nr >= 2 && nf >= 2, "rocket and fire in several COLR layers (%d, %d)", nr, nf);
+            CHECK(sat > 400 && hues >= 3, "rocket and fire drawn in colour: %d saturated pixels, %d hues", sat, hues);
+            aui_destroy(ctx);
+            free(px);
+            found = 1;
+        }
+        aui_plat_unmap(&m);
+    }
+    if (!found) printf("system colour font: none installed, skipped\n");
+}
+
+/* ------------------------------------------------------------------ multi-line and rich text */
+
+/* the glyphs of the last frame in rows (lines): how many, the leftmost and the rightmost pixel */
+static int glyph_rows(aui_ctx *ctx, int *count, int *left, int *right, int max) {
+    const aui_cmd_list *cl = aui_cmds(ctx);
+    int rows = 0, ys[64], r;
+    uint32_t i;
+    for (i = 0; i < cl->count; i++) {
+        const aui_cmd_glyph *g = &cl->cmds[i].u.glyph;
+        if (cl->cmds[i].type != AUI_CMD_GLYPH) continue;
+        for (r = 0; r < rows && abs(ys[r] - g->y) > 3; r++) {}
+        if (r == rows) {
+            if (rows == max || rows == 64) continue;
+            ys[rows] = g->y;
+            count[rows] = 0;
+            left[rows] = 1 << 30;
+            right[rows] = -(1 << 30);
+            rows++;
+        }
+        count[r]++;
+        left[r] = AUI_MIN(left[r], g->x);
+        right[r] = AUI_MAX(right[r], g->x + g->w);
+    }
+    return rows;
+}
+
+static float wrap_frame(aui_ctx *ctx, const char *s, float max_w, int flags, const aui_rich_style *st) {
+    float h;
+    aui_begin(ctx, 800, 600, 1.0f, T += 0.016);
+    h = aui_text_wrap(ctx, 20, 20, max_w, s, 10, 0x202020FFu, flags, st);
+    aui_end(ctx);
+    return h;
+}
+
+static int rows_are(aui_ctx *ctx, const char *s, float max_w, int flags, const int *want, int n) {
+    int cnt[16], lf[16], rt[16], rows, i;
+    wrap_frame(ctx, s, max_w, flags, NULL);
+    rows = glyph_rows(ctx, cnt, lf, rt, 16);
+    if (rows != n) return 0;
+    for (i = 0; i < n; i++)
+        if (cnt[i] != want[i]) return 0;
+    return 1;
+}
+
+static int same(float a, float b) { return aui_absf(a - b) < 0.001f; }
+
+/* at size 10 in the synthetic font: A and O 10 units wide, a space 5, every other character
+ * (CJK, punctuation) its .notdef, 10; line height 14 */
+static void test_wrap(aui_ctx *ctx) {
+    static const char *closing[] = {"，", "。", "、", "；", "：", "？", "！", "）", "》", "】", "」", "』", "”", "’",
+                                    ".", ",", ";", ":", "?", "!", ")", "]", "}", "%"};
+    static const char *opening[] = {"（", "《", "【", "「", "『", "“", "‘", "(", "[", "{"};
+    static const char *tokens[] = {"**", "==", "`", "\\", "A", "O", " ", "  ", "中", "，", "。", "（", "「", "\n", "\r\n",
+                                   "\xEF\xB8\x8F", "\xE2\x80\x8D", "\xFF", "\xE4\xB8", "AAAAAAAAAAAA", "\xF0\x9F\x98\x80", "."};
+    static const int two44[] = {4, 4}, three32[] = {3, 2}, three33[] = {3, 3}, four[] = {4, 4, 4, 3};
+    const aui_theme *th = aui_theme_get(ctx);
+    aui_text_metrics m;
+    aui_rich_style st;
+    char s[256];
+    int cnt[16], lf[16], rt[16], rows, i, k, bad = 0, over = 0, ink_over = 0;
+    size_t j;
+    /* words stay whole and break after spaces; trailing spaces hang */
+    m = aui_text_measure(ctx, "AAA OOO AAA", 10, 70, 0, NULL);
+    CHECK(m.lines == 2 && same(m.w, 65) && same(m.h, 28), "two lines within 70: %d lines, %.2f x %.2f", m.lines, (double)m.w, (double)m.h);
+    m = aui_text_measure(ctx, "AAA OOO AAA", 10, 64, 0, NULL);
+    CHECK(m.lines == 3 && same(m.w, 30), "three lines within 64: %d, %.2f", m.lines, (double)m.w);
+    CHECK(rows_are(ctx, "AAAA OOOO", 50, 0, two44, 2), "words are never cut while a break is possible");
+    m = aui_text_measure(ctx, "AAAA       ", 10, 42, 0, NULL);
+    CHECK(m.lines == 1 && same(m.w, 40), "trailing spaces hang past the edge: %d lines, w %.2f", m.lines, (double)m.w);
+    /* a word wider than the line: cut, never past max_w */
+    m = aui_text_measure(ctx, "AAAAAAAAAAAAAAA", 10, 45, 0, NULL);
+    CHECK(m.lines == 4 && same(m.w, 40) && rows_are(ctx, "AAAAAAAAAAAAAAA", 45, 0, four, 4), "a long word cut into 4 + 4 + 4 + 3");
+    m = aui_text_measure(ctx, "AAAAAA", 10, 3, 0, NULL);
+    CHECK(m.lines == 6, "narrower than one character: a character a line (%d)", m.lines);
+    /* CJK breaks anywhere; closing punctuation never starts a line, opening never ends one */
+    CHECK(rows_are(ctx, "中中中中中中中中", 45, 0, two44, 2), "CJK: 4 + 4 within 45");
+    for (j = 0; j < sizeof closing / sizeof closing[0]; j++) {
+        snprintf(s, sizeof s, "中中中中%s", closing[j]);
+        if (!rows_are(ctx, s, 45, 0, three32, 2)) bad++;
+        snprintf(s, sizeof s, "AAAA%s", closing[j]); /* inside a word too, when the word is cut */
+        if (!rows_are(ctx, s, 45, 0, three32, 2)) bad++;
+    }
+    CHECK(!bad, "24 closing marks: never first on a line, the character before goes with them (%d failures)", bad);
+    for (j = 0, bad = 0; j < sizeof opening / sizeof opening[0]; j++) {
+        snprintf(s, sizeof s, "中中中%s中中", opening[j]);
+        if (!rows_are(ctx, s, 45, 0, three33, 2)) bad++;
+    }
+    CHECK(!bad, "10 opening marks: never last on a line (%d failures)", bad);
+    /* '\n', "\r\n", '\r'; para_gap; spaces after '\n' kept, after a wrap dropped */
+    memset(&st, 0, sizeof st);
+    st.line_h = 16;
+    st.para_gap = 5;
+    m = aui_text_measure(ctx, "A\nO\n\nA", 10, 0, 0, &st);
+    CHECK(m.lines == 4 && same(m.h, 4 * 16 + 3 * 5), "4 lines, 3 paragraph gaps: %d, %.2f", m.lines, (double)m.h);
+    CHECK(same(wrap_frame(ctx, "A\nO\n\nA", 0, 0, &st), m.h), "aui_text_wrap returns the same height");
+    CHECK(aui_text_measure(ctx, "A\r\nO", 10, 0, 0, NULL).lines == 2 && aui_text_measure(ctx, "A\rO", 10, 0, 0, NULL).lines == 2 &&
+              aui_text_measure(ctx, "A\n", 10, 0, 0, NULL).lines == 2 && aui_text_measure(ctx, "", 10, 0, 0, NULL).lines == 0 &&
+              aui_text_measure(ctx, "", 10, 0, 0, NULL).h == 0,
+          "\\r\\n and \\r end lines; a final \\n starts an empty one; an empty string has none");
+    m = aui_text_measure(ctx, "A\n  O", 10, 0, 0, NULL);
+    wrap_frame(ctx, "A\n  O", 0, 0, NULL);
+    rows = glyph_rows(ctx, cnt, lf, rt, 16);
+    CHECK(same(m.w, 20) && rows == 2 && lf[1] == 20 + 10 + 1, "indentation after \\n kept (w %.2f, x %d)", (double)m.w, rows == 2 ? lf[1] : -1);
+    wrap_frame(ctx, "AAAA      OOOO", 45, 0, NULL);
+    rows = glyph_rows(ctx, cnt, lf, rt, 16);
+    CHECK(rows == 2 && lf[1] == 20 + 1, "spaces at a wrapped line's start dropped (x %d)", rows == 2 ? lf[1] : -1);
+    /* alignment per line, within max_w */
+    wrap_frame(ctx, "AO", 100, AUI_TEXT_RIGHT, NULL);
+    rows = glyph_rows(ctx, cnt, lf, rt, 16);
+    CHECK(rows == 1 && rt[0] == 20 + 100 - 1, "right-aligned: the line ends at x + max_w (%d)", rows ? rt[0] : -1);
+    wrap_frame(ctx, "AO", 100, AUI_TEXT_CENTER, NULL);
+    rows = glyph_rows(ctx, cnt, lf, rt, 16);
+    CHECK(rows == 1 && lf[0] == 20 + 40 + 1, "centred (%d)", rows ? lf[0] : -1);
+    /* rich text */
+    CHECK(same(aui_text_measure(ctx, "**AO**", 10, 0, 0, NULL).w, 60) && same(aui_text_measure(ctx, "**AO**", 10, 0, AUI_TEXT_RICH, NULL).w, 20),
+          "**: shown as is without AUI_TEXT_RICH, a span with it");
+    wrap_frame(ctx, "**AO**", 0, AUI_TEXT_RICH, NULL);
+    CHECK(cmds_of(ctx, AUI_CMD_GLYPH, 0) == 4, "strong: each glyph twice, optical bold (%d)", cmds_of(ctx, AUI_CMD_GLYPH, 0));
+    wrap_frame(ctx, "**AO**", 0, 0, NULL);
+    CHECK(cmds_of(ctx, AUI_CMD_GLYPH, 0) == 6, "without AUI_TEXT_RICH the asterisks are drawn (%d)", cmds_of(ctx, AUI_CMD_GLYPH, 0));
+    m = aui_text_measure(ctx, "==AO==", 10, 0, AUI_TEXT_RICH, NULL);
+    wrap_frame(ctx, "==AO==", 0, AUI_TEXT_RICH, NULL);
+    CHECK(same(m.w, 26) && cmds_of(ctx, AUI_CMD_RECT, AUI_ALPHA(th->accent, th->dark ? 51 : 36)) == 1 && cmds_of(ctx, AUI_CMD_GLYPH, 0) == 2,
+          "==: a capsule of the translucent accent behind, 3 units of padding a side (w %.2f)", (double)m.w);
+    m = aui_text_measure(ctx, "`AO`", 10, 0, AUI_TEXT_RICH, NULL);
+    wrap_frame(ctx, "`AO`", 0, AUI_TEXT_RICH, NULL);
+    {
+        const aui_cmd_list *cl = aui_cmds(ctx);
+        uint32_t q;
+        int code = 0;
+        for (q = 0; q < cl->count; q++)
+            code += cl->cmds[q].type == AUI_CMD_RECT && cl->cmds[q].u.rect.fill == th->tag && cl->cmds[q].u.rect.stroke == th->line &&
+                    cl->cmds[q].u.rect.stroke_w >= 1;
+        CHECK(same(m.w, 2 * 9 + 2 * 4) && code == 1, "`: monospace at 0.9 x size in a tag capsule with a line border (w %.2f)", (double)m.w);
+    }
+    memset(&st, 0, sizeof st);
+    st.hl_bg = 0x11223344u;
+    st.code_fg = 0x00FF00FFu;
+    wrap_frame(ctx, "==A== `OO`", 0, AUI_TEXT_RICH, &st);
+    CHECK(cmds_of(ctx, AUI_CMD_RECT, 0x11223344u) == 1 && cmds_of(ctx, AUI_CMD_GLYPH, 0x00FF00FFu) == 2, "style colours used");
+    wrap_frame(ctx, "==AAAA AAAA==", 50, AUI_TEXT_RICH, NULL);
+    CHECK(cmds_of(ctx, AUI_CMD_RECT, AUI_ALPHA(th->accent, th->dark ? 51 : 36)) == 2, "a highlight over two lines: a whole capsule on each");
+    CHECK(same(aui_text_measure(ctx, "a **b ==c `d", 10, 0, AUI_TEXT_RICH, NULL).w, aui_text_measure(ctx, "a **b ==c `d", 10, 0, 0, NULL).w),
+          "unclosed markers are text");
+    CHECK(same(aui_text_measure(ctx, "\\*\\*AO\\*\\*", 10, 0, AUI_TEXT_RICH, NULL).w, 60) &&
+              same(aui_text_measure(ctx, "\\*\\*AO\\*\\*", 10, 0, 0, NULL).w, 100) &&
+              same(aui_text_measure(ctx, "\\\\ \\= \\`", 10, 0, AUI_TEXT_RICH, NULL).w, 40),
+          "\\* \\= \\` \\\\ give the character");
+    CHECK(same(aui_text_measure(ctx, "`**==`", 10, 0, AUI_TEXT_RICH, NULL).w, 4 * 9 + 8), "no markers inside code");
+    /* fuzz: random rich strings, every width and alignment: measure and draw agree, nothing past max_w */
+    rng = 0xBADC0DEu;
+    for (i = 0; i < 3000; i++) {
+        float w = (float)(rnd() % 300), h;
+        int flags = (int)(rnd() % 3) | (rnd() & 1 ? AUI_TEXT_RICH : 0), len = 0, ntok = 1 + (int)(rnd() % 24);
+        for (k = 0; k < ntok; k++) {
+            const char *t = tokens[rnd() % (sizeof tokens / sizeof tokens[0])];
+            size_t tl = strlen(t);
+            if (len + (int)tl >= (int)sizeof s) break;
+            memcpy(s + len, t, tl);
+            len += (int)tl;
+        }
+        s[len] = 0;
+        m = aui_text_measure(ctx, s, 10, w, flags, NULL);
+        h = wrap_frame(ctx, s, w, flags, NULL);
+        if (!same(h, m.h) || (len && m.lines < 1)) bad++;
+        if (w >= 24 && m.w > w + 0.001f) over++;
+        if (w >= 24) {
+            rows = glyph_rows(ctx, cnt, lf, rt, 16);
+            for (k = 0; k < rows; k++) ink_over += lf[k] < 20 || rt[k] > 20 + (int)w + 1;
+        }
+    }
+    CHECK(!bad && !over && !ink_over, "3000 random rich strings: measure = draw, within max_w (%d, %d, %d)", bad, over, ink_over);
+}
+
 static void test_system_fonts(void) {
     aui_ctx *ctx = aui_create();
     int n = aui_font_autodetect(ctx), i;
@@ -2006,14 +2495,14 @@ static void test_system_fonts(void) {
         memset(&s, 0, sizeof s);
         aui_fonts_lookup(&ctx->fonts, AUI_FONT_UI, 'g', &font, &gid);
         CHECK(font >= 0 && gid > 0, "a Latin glyph in the system fonts");
-        if (font >= 0 && !aui_ttf_raster(&ctx->fonts.font[font / 4][font % 4], gid, 40, 0, &bm, &s)) {
+        if (font >= 0 && !aui_ttf_raster(&ctx->fonts.font[font / AUI_FONT_STACK][font % AUI_FONT_STACK], gid, 40, 0, &bm, &s)) {
             CHECK(bm.w > 5 && bm.h > 10 && coverage_sum(&bm) > 40, "g rasterized: %dx%d", bm.w, bm.h);
             free(bm.a8);
         }
         aui_fonts_lookup(&ctx->fonts, AUI_FONT_UI, 0xE9, &font, &gid); /* usually a compound glyph */
-        if (font >= 0 && gid) CHECK(aui_ttf_outline(&ctx->fonts.font[font / 4][font % 4], gid, 0.05f, 0, &s.segs, &s.seg_cap) > 4, "é outline");
+        if (font >= 0 && gid) CHECK(aui_ttf_outline(&ctx->fonts.font[font / AUI_FONT_STACK][font % AUI_FONT_STACK], gid, 0.05f, 0, &s.segs, &s.seg_cap) > 4, "é outline");
         aui_fonts_lookup(&ctx->fonts, AUI_FONT_UI, 0x6C38, &font, &gid);
-        if (font >= 0 && gid && !aui_ttf_raster(&ctx->fonts.font[font / 4][font % 4], gid, 40, 0, &bm, &s)) {
+        if (font >= 0 && gid && !aui_ttf_raster(&ctx->fonts.font[font / AUI_FONT_STACK][font % AUI_FONT_STACK], gid, 40, 0, &bm, &s)) {
             CHECK(bm.w > 20 && coverage_sum(&bm) > 150, "永 rasterized: %dx%d", bm.w, bm.h);
             printf("system fonts: 永 at 40 px is %d x %d, coverage %.0f px\n", bm.w, bm.h, (double)coverage_sum(&bm));
             free(bm.a8);
@@ -2053,13 +2542,16 @@ int main(int argc, char **argv) {
     test_menu(ctx);
     test_window(ctx);
     test_tooltip(ctx);
+    test_wrap(ctx);
     aui_destroy(ctx);
+    test_colr();
     test_image_hash();
     test_svg();
     test_icons();
     test_cursors();
     free(f.p);
     test_system_fonts();
+    test_system_colr();
 #if defined(__linux__)
     test_x11();
 #endif

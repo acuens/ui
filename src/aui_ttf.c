@@ -1,7 +1,9 @@
 /*
  * aui_ttf.c - TrueType (.ttf) and TrueType Collection (.ttc) fonts, written from the
  * specification: table directory, head, maxp, hhea, hmtx, loca (short and long), glyf
- * (simple and compound glyphs), cmap (formats 4 and 12), name, OS/2. Glyphs are flattened
+ * (simple and compound glyphs), cmap (formats 4 and 12), name, OS/2, and COLR (version 0, and
+ * the version 0 records of version 1) with CPAL for colour emoji drawn as layers of ordinary
+ * glyphs, each in a palette colour or the text's. Glyphs are flattened
  * to line segments (< 0.1 px error) and rasterized by analytic area coverage into A8
  * bitmaps, cached in an atlas of bounded size (1 MiB growing to 4 MiB) with least recently
  * used eviction by bands.
@@ -264,6 +266,29 @@ int aui_ttf_open(aui_font *f, const uint8_t *data, size_t size, int face, const 
         uint32_t ng = be32(data + f->cmap + 12);
         if (ng > f->cmap_len / 12 || !in_range(16, ng * 12u, f->cmap_len)) return E_TRUNC;
     }
+    /* COLR and CPAL (optional): the version 0 part (version 1 begins with the same 14 bytes),
+     * palette 0. A table that is cut short or points outside itself: no colour, no error. */
+    if (!find_table(data, sz, base, "COLR", &off, &len) && len >= 14 && be16(data + off) <= 1) {
+        const uint8_t *c = data + off;
+        uint32_t nb = be16(c + 2), bo = be32(c + 4), lo = be32(c + 8), nl = be16(c + 12), po, pl;
+        if (nb && nl && in_range(bo, nb * 6, len) && in_range(lo, nl * 4, len) &&
+            !find_table(data, sz, base, "CPAL", &po, &pl) && pl >= 14 && be16(data + po) <= 1) {
+            const uint8_t *p = data + po;
+            uint32_t ne = be16(p + 2), np = be16(p + 4), nr = be16(p + 6), ro = be32(p + 8), first = be16(p + 12);
+            if (np && in_range(12, np * 2, pl) && in_range(ro, nr * 4, pl) && first + ne <= nr) {
+                f->colr = off;
+                f->colr_len = len;
+                f->cpal = po;
+                f->cpal_len = pl;
+                f->colr_bases = bo;
+                f->colr_layers = lo;
+                f->colr_nbases = (uint16_t)nb;
+                f->colr_nlayers = (uint16_t)nl;
+                f->cpal_entries = (uint16_t)ne;
+                f->cpal_colors = ro + first * 4;
+            }
+        }
+    }
     /* widest digit, for tabular figures */
     for (i = '0'; i <= '9'; i++) {
         uint32_t g = aui_ttf_glyph(f, i);
@@ -326,6 +351,44 @@ int aui_ttf_advance(const aui_font *f, uint32_t gid) {
     uint32_t i = gid < (uint32_t)f->nhmetrics ? gid : (uint32_t)f->nhmetrics - 1;
     if (!f->data || f->nhmetrics <= 0) return 0;
     return be16(f->data + f->hmtx + 4 * i);
+}
+
+int aui_ttf_colr_layers(const aui_font *f, uint32_t gid, aui_colr_layer *out, int max) {
+    const uint8_t *c, *rec;
+    uint32_t lo = 0, hi, first, num, i;
+    if (!f || !f->data || !f->colr || max <= 0 || gid >= (uint32_t)f->nglyphs) return 0;
+    c = f->data + f->colr;
+    hi = f->colr_nbases;
+    if (!in_range(f->colr_bases, hi * 6, f->colr_len)) return 0;
+    while (lo < hi) { /* base glyph records are sorted by glyph id */
+        uint32_t mid = (lo + hi) / 2;
+        if (be16(c + f->colr_bases + 6 * mid) < gid) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo >= f->colr_nbases) return 0;
+    rec = c + f->colr_bases + 6 * lo;
+    first = be16(rec + 2);
+    num = be16(rec + 4);
+    if (be16(rec) != gid || num == 0 || first + num > f->colr_nlayers ||
+        !in_range(f->colr_layers + 4 * first, 4 * num, f->colr_len))
+        return 0;
+    if (num > (uint32_t)max) num = (uint32_t)max;
+    for (i = 0; i < num; i++) {
+        const uint8_t *l = c + f->colr_layers + 4 * (first + i);
+        uint32_t g = be16(l), pi = be16(l + 2);
+        if (g >= (uint32_t)f->nglyphs) return 0;
+        if (pi != 0xFFFF && (pi >= f->cpal_entries || !in_range(f->cpal_colors + 4 * pi, 4, f->cpal_len))) return 0;
+        if (out) {
+            out[i].gid = g;
+            out[i].use_fg = pi == 0xFFFF;
+            out[i].color = 0;
+            if (pi != 0xFFFF) {
+                const uint8_t *p = f->data + f->cpal + f->cpal_colors + 4 * pi;
+                out[i].color = AUI_RGBA(p[2], p[1], p[0], p[3]); /* BGRA in the file */
+            }
+        }
+    }
+    return (int)num;
 }
 
 /* ------------------------------------------------------------------ outlines */
@@ -829,33 +892,61 @@ const aui_glyph_entry *aui_atlas_get(aui_atlas_t *a, const aui_font *f, int font
 
 /* ------------------------------------------------------------------ font stacks */
 
+/* characters shown as emoji when no variation selector says otherwise (Unicode's
+ * Emoji_Presentation; U+1F300..U+1FAFF taken whole) */
+static const uint32_t EMOJI[][2] = {
+    {0x231A, 0x231B}, {0x23E9, 0x23EC}, {0x23F0, 0x23F0}, {0x23F3, 0x23F3}, {0x25FD, 0x25FE}, {0x2614, 0x2615},
+    {0x2648, 0x2653}, {0x267F, 0x267F}, {0x2693, 0x2693}, {0x26A1, 0x26A1}, {0x26AA, 0x26AB}, {0x26BD, 0x26BE},
+    {0x26C4, 0x26C5}, {0x26CE, 0x26CE}, {0x26D4, 0x26D4}, {0x26EA, 0x26EA}, {0x26F2, 0x26F3}, {0x26F5, 0x26F5},
+    {0x26FA, 0x26FA}, {0x26FD, 0x26FD}, {0x2705, 0x2705}, {0x270A, 0x270B}, {0x2728, 0x2728}, {0x274C, 0x274C},
+    {0x274E, 0x274E}, {0x2753, 0x2755}, {0x2757, 0x2757}, {0x2795, 0x2797}, {0x27B0, 0x27B0}, {0x27BF, 0x27BF},
+    {0x2B1B, 0x2B1C}, {0x2B50, 0x2B50}, {0x2B55, 0x2B55}, {0x1F004, 0x1F004}, {0x1F0CF, 0x1F0CF}, {0x1F18E, 0x1F18E},
+    {0x1F191, 0x1F19A}, {0x1F1E6, 0x1F1FF}, {0x1F201, 0x1F201}, {0x1F21A, 0x1F21A}, {0x1F22F, 0x1F22F},
+    {0x1F232, 0x1F236}, {0x1F238, 0x1F23A}, {0x1F250, 0x1F251}, {0x1F300, 0x1FAFF}};
+
+static int emoji_default(uint32_t cp) {
+    size_t i;
+    for (i = 0; cp >= 0x231A && i < sizeof EMOJI / sizeof EMOJI[0]; i++)
+        if (cp >= EMOJI[i][0] && cp <= EMOJI[i][1]) return 1;
+    return 0;
+}
+
+/* the style's stack, then the other style's as a last resort: the first font with cp; color:
+ * the first with colour layers for it */
+static int find_font(aui_fonts *fs, int style, uint32_t cp, int color, int *font, uint32_t *gid) {
+    int st, i;
+    for (st = 0; st < 2; st++) {
+        int sty = st ? !style : style;
+        for (i = 0; i < fs->count[sty]; i++) {
+            const aui_font *f = &fs->font[sty][i];
+            uint32_t g = color && !f->colr ? 0 : aui_ttf_glyph(f, cp);
+            if (g && (!color || aui_ttf_colr_layers(f, g, NULL, AUI_COLR_LAYERS) > 0)) {
+                *font = sty * AUI_FONT_STACK + i;
+                *gid = g;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+void aui_fonts_find(aui_fonts *fs, int style, uint32_t cp, int emoji, int *font, uint32_t *gid) {
+    *font = -1;
+    *gid = 0;
+    if ((emoji && find_font(fs, style, cp, 1, font, gid)) || find_font(fs, style, cp, 0, font, gid)) return;
+    if (fs->count[style]) *font = style * AUI_FONT_STACK; /* .notdef of the first font there is */
+    else if (fs->count[!style]) *font = (!style) * AUI_FONT_STACK;
+}
+
 void aui_fonts_lookup(aui_fonts *fs, int style, uint32_t cp, int *font, uint32_t *gid) {
     aui_cp_entry *ce = &fs->cp_cache[style][cp & (AUI_CP_CACHE - 1)];
-    int st, i;
     if (ce->cp == cp && ce->font) {
         *font = ce->font - 1;
         *gid = ce->gid;
         return;
     }
-    *font = -1;
-    *gid = 0;
-    /* the style's stack, then the other style's as a last resort */
-    for (st = 0; st < 2 && *font < 0; st++) {
-        int sty = st ? !style : style;
-        for (i = 0; i < fs->count[sty]; i++) {
-            uint32_t g = aui_ttf_glyph(&fs->font[sty][i], cp);
-            if (g) {
-                *font = sty * AUI_FONT_STACK + i;
-                *gid = g;
-                break;
-            }
-        }
-    }
-    if (*font < 0) { /* .notdef of the first font there is */
-        if (fs->count[style]) *font = style * AUI_FONT_STACK;
-        else if (fs->count[!style]) *font = (!style) * AUI_FONT_STACK;
-        else return;
-    }
+    aui_fonts_find(fs, style, cp, emoji_default(cp), font, gid);
+    if (*font < 0) return;
     ce->cp = cp;
     ce->font = (uint16_t)(*font + 1);
     ce->gid = (uint16_t)*gid;
@@ -911,8 +1002,18 @@ int aui_font_autodetect(aui_ctx *ctx) {
     for (style = 0; style < 2; style++) {
         if (ctx->fonts.count[style]) continue;
         n = aui_plat_font_candidates(style, paths, 16);
-        for (i = 0; i < n && ctx->fonts.count[style] < AUI_FONT_STACK; i++)
-            if (!aui_font_add(ctx, style, paths[i], 0, NULL)) loaded++;
+        for (i = 0; i < n && ctx->fonts.count[style] < AUI_FONT_STACK; i++) {
+            aui_font *f;
+            if (aui_font_add(ctx, style, paths[i], 0, NULL)) continue;
+            f = &ctx->fonts.font[style][ctx->fonts.count[style] - 1];
+            if (ctx->fonts.count[style] == AUI_FONT_STACK && !f->colr) { /* the last place: a colour font's */
+                aui_plat_unmap(&f->map);
+                memset(f, 0, sizeof *f);
+                ctx->fonts.count[style]--;
+                continue;
+            }
+            loaded++;
+        }
     }
     return loaded;
 }

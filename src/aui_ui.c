@@ -174,6 +174,7 @@ void aui_destroy(aui_ctx *ctx) {
     aui_scratch_free(&ctx->scratch);
     aui_fonts_free(&ctx->fonts);
     free(ctx->bboxes);
+    free(ctx->atoms);
     for (i = 0; i < ctx->ndrop; i++) free(ctx->drop[i]);
     free(ctx->clip_local);
     free(ctx);
@@ -816,6 +817,68 @@ static void glyph_as_path(aui_ctx *ctx, const aui_font *f, uint32_t gid, float p
     free(pts);
 }
 
+/* format characters without a glyph or an advance: variation selectors (U+FE0F emoji, U+FE0E
+ * text), zero-width space, joiners and direction marks, word joiner, byte order mark, tags */
+static int zero_width(uint32_t cp) {
+    return cp >= 0x200B && ((cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0x200B && cp <= 0x200F) || (cp >= 0x2060 && cp <= 0x2064) ||
+           cp == 0xFEFF || (cp >= 0xE0020 && cp <= 0xE007F));
+}
+
+/* U+FE0E or U+FE0F encoded at pos (EF B8 8E / 8F), else 0: the variation selector after a character */
+static uint32_t selector_at(const char *s, int pos, int len) {
+    const unsigned char *p = (const unsigned char *)s + pos;
+    return pos + 3 <= len && p[0] == 0xEF && p[1] == 0xB8 && (p[2] & 0xFE) == 0x8E ? 0xFE00u | (p[2] & 0x0Fu) : 0;
+}
+
+/* the font and glyph of cp, given the character after it (a variation selector or not) */
+static const aui_font *char_font(aui_ctx *ctx, int style, uint32_t cp, uint32_t next, int *font, uint32_t *gid) {
+    if (next == 0xFE0F || next == 0xFE0E) aui_fonts_find(&ctx->fonts, style, cp, next == 0xFE0F, font, gid);
+    else aui_fonts_lookup(&ctx->fonts, style, cp, font, gid);
+    return *font < 0 ? NULL : font_at(ctx, *font);
+}
+
+/* one glyph with its pen at gx on the baseline: from the atlas, or a PATH when too big for it */
+static void put_glyph(aui_ctx *ctx, const aui_font *f, int font, uint32_t gid, float px, float gx, float base, aui_color c) {
+    float fl = aui_floorf(gx);
+    int phase = (int)((gx - fl) * 4.0f) & 3;
+    const aui_glyph_entry *e = aui_atlas_get(&ctx->fonts.atlas, f, font, gid, px, phase, &ctx->scratch);
+    if (!e || e->path) {
+        if (visible(ctx, gx - px, base - px * 1.5f, px * 3, px * 3)) glyph_as_path(ctx, f, gid, aui_roundf(px * 4) / 4, gx, base, c);
+    } else if (e->w) {
+        aui_cmd_glyph g;
+        g.x = (int32_t)fl + e->left;
+        g.y = (int32_t)base + e->top;
+        g.u = e->u;
+        g.v = e->v;
+        g.w = e->w;
+        g.h = e->h;
+        g.color = c;
+        g.gen = e->gen;
+        if (visible(ctx, (float)g.x, (float)g.y, (float)g.w, (float)g.h)) {
+            sync_clip(ctx);
+            aui_cmd_add_glyph(&ctx->cl, &g);
+        }
+    }
+}
+
+/* a glyph of a colour font: its COLR layers bottom to top, each an ordinary glyph in its
+ * palette colour (with the alpha of c) or in c; without layers the glyph itself in c */
+static void put_layers(aui_ctx *ctx, const aui_font *f, int font, uint32_t gid, float px, float gx, float base, aui_color c) {
+    aui_colr_layer l[AUI_COLR_LAYERS];
+    int n = aui_ttf_colr_layers(f, gid, l, AUI_COLR_LAYERS), k;
+    if (n <= 0) put_glyph(ctx, f, font, gid, px, gx, base, c);
+    for (k = 0; k < n; k++)
+        put_glyph(ctx, f, font, l[k].gid, px, gx, base,
+                  l[k].use_fg ? c : AUI_ALPHA(l[k].color, aui_div255((l[k].color & 0xFFu) * (c & 0xFFu))));
+}
+
+/* a character's glyph; text: U+FE0E followed, no colours */
+static void put_char(aui_ctx *ctx, const aui_font *f, int font, uint32_t gid, int text, float px, float gx, float base,
+                     aui_color c) {
+    if (f->colr && !text) put_layers(ctx, f, font, gid, px, gx, base, c);
+    else put_glyph(ctx, f, font, gid, px, gx, base, c);
+}
+
 /* lays out (and with draw, emits) a run in physical pixels; returns the physical advance.
  * max_w > 0: stop where the rest would not fit, leaving room for an ellipsis. */
 static float run(aui_ctx *ctx, float x, float base, const char *s, int len, float px, aui_color c, int flags, int draw,
@@ -827,15 +890,18 @@ static float run(aui_ctx *ctx, float x, float base, const char *s, int len, floa
     if (!pf) return 0;
     if (flags & AUI_TEXT_TNUM) tab = (float)pf->digit_adv * px / (float)pf->upem;
     while (pos < len) {
-        uint32_t cp, gid;
+        uint32_t cp, gid, next;
         int font, n = aui_utf8_decode(s + pos, len - pos, &cp);
         const aui_font *f;
         float adv, off = 0;
         if (n <= 0) break;
+        if (zero_width(cp)) {
+            pos += n;
+            continue;
+        }
+        next = selector_at(s, pos + n, len);
         if (cp == '\n' || cp == '\r' || cp == '\t') cp = ' ';
-        aui_fonts_lookup(&ctx->fonts, style, cp, &font, &gid);
-        if (font < 0) break;
-        f = font_at(ctx, font);
+        if (!(f = char_font(ctx, style, cp, next, &font, &gid))) break;
         adv = (float)aui_ttf_advance(f, gid) * px / (float)f->upem;
         if (tab > 0 && cp >= '0' && cp <= '9') {
             off = (tab - adv) * 0.5f;
@@ -845,29 +911,7 @@ static float run(aui_ctx *ctx, float x, float base, const char *s, int len, floa
             if (cut) *cut = pos;
             break;
         }
-        if (draw && cp != ' ') {
-            float gx = pen + off, fl = aui_floorf(gx);
-            int phase = (int)((gx - fl) * 4.0f) & 3;
-            const aui_glyph_entry *e = aui_atlas_get(&ctx->fonts.atlas, f, font, gid, px, phase, &ctx->scratch);
-            if (!e || e->path) {
-                if (visible(ctx, gx - px, base - px * 1.5f, px * 3, px * 3))
-                    glyph_as_path(ctx, f, gid, aui_roundf(px * 4) / 4, gx, base, c);
-            } else if (e->w) {
-                aui_cmd_glyph g;
-                g.x = (int32_t)fl + e->left;
-                g.y = (int32_t)base + e->top;
-                g.u = e->u;
-                g.v = e->v;
-                g.w = e->w;
-                g.h = e->h;
-                g.color = c;
-                g.gen = e->gen;
-                if (visible(ctx, (float)g.x, (float)g.y, (float)g.w, (float)g.h)) {
-                    sync_clip(ctx);
-                    aui_cmd_add_glyph(&ctx->cl, &g);
-                }
-            }
-        }
+        if (draw && cp != ' ') put_char(ctx, f, font, gid, next == 0xFE0E, px, pen + off, base, c);
         pen += adv;
         pos += n;
     }
@@ -922,6 +966,328 @@ void aui_text_box(aui_ctx *ctx, aui_rect r, const char *s, float size, aui_color
     if ((flags & 3) == AUI_TEXT_CENTER) x += aui_roundf((bw - w) * 0.5f);
     else if ((flags & 3) == AUI_TEXT_RIGHT) x += bw - w;
     run(ctx, x, base, s, len, px, c, flags, 1, 0, NULL);
+}
+
+/* ------------------------------------------------------------------ multi-line and rich text */
+
+enum { SPAN_STRONG = 1, SPAN_HL = 2, SPAN_CODE = 4, SPAN_BOX = SPAN_HL | SPAN_CODE };
+/* break classes: a space, a letter of a word, '\n'; else ideographic (breaks on both sides).
+ * NOT_FIRST: closing punctuation, never a line's first; NOT_LAST: opening, never its last */
+enum { BRK_SPACE = 1, BRK_WORD = 2, BRK_NL = 4, BRK_NOT_FIRST = 8, BRK_NOT_LAST = 16 };
+
+typedef struct aui_atom {
+    uint32_t cp;
+    float w;                  /* advance, physical */
+    uint8_t span, brk, vs, pad; /* vs: 1 U+FE0F follows, 2 U+FE0E */
+} aui_atom;
+
+static int brk_class(uint32_t cp) {
+    static const uint16_t closing[] = {0xFF0C, 0x3002, 0x3001, 0xFF1B, 0xFF1A, 0xFF1F, 0xFF01, 0xFF09, 0x300B, 0x3011, 0x300D,
+                                     0x300F, 0x201D};
+    static const uint16_t opening[] = {0xFF08, 0x300A, 0x3010, 0x300C, 0x300E, 0x201C, 0x2018};
+    size_t i;
+    if (cp == ' ' || cp == '\t') return BRK_SPACE;
+    if (cp < 0x80)
+        return BRK_WORD | (cp && strchr(".,;:?!)]}%", (int)cp) ? BRK_NOT_FIRST : 0) | (cp && strchr("([{", (int)cp) ? BRK_NOT_LAST : 0);
+    if (cp == 0x2019) return BRK_WORD | BRK_NOT_FIRST; /* also the apostrophe of "don't" */
+    for (i = 0; i < sizeof closing / sizeof closing[0]; i++)
+        if (cp == closing[i]) return BRK_NOT_FIRST;
+    for (i = 0; i < sizeof opening / sizeof opening[0]; i++)
+        if (cp == opening[i]) return BRK_NOT_LAST;
+    if ((cp >= 0xC0 && cp < 0x250) || (cp >= 0x370 && cp < 0x530) || (cp >= 0x1E00 && cp < 0x1F00)) return BRK_WORD;
+    return 0;
+}
+
+static int can_break(int a, int b) { /* between a character of class a and the next, of class b */
+    if (b & BRK_SPACE) return 0;
+    if (a & BRK_SPACE) return 1;
+    if ((a & BRK_NOT_LAST) || (b & BRK_NOT_FIRST)) return 0;
+    return !((a & BRK_WORD) && (b & BRK_WORD));
+}
+
+static int escapable(char ch) { return ch == '*' || ch == '=' || ch == '`' || ch == '\\'; }
+
+/* where a span opened before p closes: the next "**" (kind '*'), "==" ('=') or "`", past
+ * escapes and, for ** and ==, past code spans; -1: it does not */
+static int span_close(const char *s, int len, int p, char kind) {
+    while (p < len) {
+        if (kind != '`' && s[p] == '\\' && p + 1 < len && escapable(s[p + 1])) {
+            p += 2;
+        } else if (s[p] == '`') {
+            int q;
+            if (kind == '`') return p;
+            q = span_close(s, len, p + 1, '`');
+            p = q < 0 ? p + 1 : q + 1;
+        } else if (kind != '`' && s[p] == kind && p + 1 < len && s[p + 1] == kind) {
+            return p;
+        } else {
+            p++;
+        }
+    }
+    return -1;
+}
+
+/* s as atoms in ctx->atoms, the markers of rich text taken out; returns their count */
+static int text_atoms(aui_ctx *ctx, const char *s, int len, int rich) {
+    int pos = 0, n = 0, span = 0, ends[3] = {-1, -1, -1}; /* where strong, highlight, code close */
+    aui_atom *a = aui_grow(ctx->atoms, &ctx->atom_cap, (size_t)len + 1, sizeof(aui_atom));
+    if (!a) return 0;
+    ctx->atoms = a;
+    while (pos < len) {
+        uint32_t cp;
+        char ch = s[pos];
+        int k;
+        if (rich && (span & SPAN_CODE)) {
+            if (pos == ends[2]) { /* nothing but the closing ` ends code: no markers, no escapes */
+                span &= ~SPAN_CODE;
+                pos++;
+                continue;
+            }
+        } else if (rich && ch == '\\' && pos + 1 < len && escapable(s[pos + 1])) {
+            pos++; /* the next character as itself */
+        } else if (rich && (ch == '`' || ((ch == '*' || ch == '=') && pos + 1 < len && s[pos + 1] == ch))) {
+            int bit = ch == '*' ? 0 : ch == '=' ? 1 : 2, w = bit == 2 ? 1 : 2, q;
+            if (span & (1 << bit)) {
+                if (pos == ends[bit]) {
+                    span &= ~(1 << bit);
+                    pos += w;
+                    continue;
+                }
+            } else if ((q = span_close(s, len, pos + w, ch)) >= 0) {
+                span |= 1 << bit;
+                ends[bit] = q;
+                pos += w;
+                continue;
+            }
+        }
+        k = aui_utf8_decode(s + pos, len - pos, &cp);
+        if (k <= 0) break;
+        pos += k;
+        if (cp == '\r') { /* "\r\n" and a lone '\r' end a line as '\n' does */
+            if (pos < len && s[pos] == '\n') pos++;
+            cp = '\n';
+        }
+        if (zero_width(cp)) {
+            if (n && (cp == 0xFE0F || cp == 0xFE0E)) a[n - 1].vs = cp == 0xFE0F ? 1 : 2;
+            continue;
+        }
+        a[n].cp = cp;
+        a[n].w = 0;
+        a[n].span = (uint8_t)span;
+        a[n].brk = (uint8_t)(cp == '\n' ? BRK_NL : brk_class(cp));
+        a[n].vs = a[n].pad = 0;
+        n++;
+    }
+    return n;
+}
+
+typedef struct layout {
+    aui_ctx *ctx;
+    const aui_atom *a;
+    int n, flags;
+    float px, max_w, pad_hl, pad_code; /* physical; max_w 0: no wrapping */
+} layout;
+
+/* the font, glyph, size and advance of an atom; off: where tabular digits put the glyph */
+static float atom_glyph(const layout *L, const aui_atom *a, const aui_font **f, int *font, uint32_t *gid, float *px,
+                        float *off) {
+    int style = (a->span & SPAN_CODE) || (L->flags & AUI_TEXT_MONO) ? AUI_FONT_MONO : AUI_FONT_UI;
+    uint32_t cp = (a->brk & BRK_SPACE) ? ' ' : a->cp;
+    float adv;
+    *px = (a->span & SPAN_CODE) ? L->px * 0.9f : L->px;
+    *off = 0;
+    *f = NULL;
+    if (a->brk & BRK_NL) return 0;
+    *f = char_font(L->ctx, style, cp, a->vs == 1 ? 0xFE0F : a->vs == 2 ? 0xFE0E : 0, font, gid);
+    if (!*f) return 0;
+    adv = (float)aui_ttf_advance(*f, *gid) * *px / (float)(*f)->upem;
+    if ((L->flags & AUI_TEXT_TNUM) && cp >= '0' && cp <= '9') {
+        const aui_font *pf = style_font(L->ctx, style);
+        float tab = (float)pf->digit_adv * *px / (float)pf->upem;
+        if (tab > 0) {
+            *off = (tab - adv) * 0.5f;
+            adv = tab;
+        }
+    }
+    return adv;
+}
+
+static float pads(const layout *L, int bits) { return (bits & SPAN_HL ? L->pad_hl : 0) + (bits & SPAN_CODE ? L->pad_code : 0); }
+
+/* the width of atoms [b, e) as a line: a capsule's padding where its span starts and ends */
+static float line_width(const layout *L, int b, int e) {
+    float w = 0;
+    int i, prev = 0;
+    for (i = b; i < e; i++) {
+        int on = L->a[i].span & SPAN_BOX;
+        w += pads(L, on ^ prev) + L->a[i].w;
+        prev = on;
+    }
+    return w + pads(L, prev);
+}
+
+/* the line from atom b: its atoms [b, *e), trailing spaces left out, and where the next one
+ * starts. Returns 0 at the end of the text, 1 after '\n', 2 when wrapped. */
+static int next_line(const layout *L, int b, int *e, int *next) {
+    const aui_atom *a = L->a;
+    float acc = 0;
+    int i, prev = 0, vis = b, brk = -1, brk_vis = b;
+    for (i = b; i < L->n && !(a[i].brk & BRK_NL); i++) {
+        int on = a[i].span & SPAN_BOX;
+        if (vis > b && can_break(a[i - 1].brk, a[i].brk)) {
+            brk = i;
+            brk_vis = vis;
+        }
+        acc += pads(L, on ^ prev) + a[i].w;
+        prev = on;
+        if (a[i].brk & BRK_SPACE) continue; /* spaces may hang past the edge */
+        if (L->max_w > 0 && vis > b && acc + pads(L, on) > L->max_w + 0.001f) {
+            if (brk > b) { /* at the last break opportunity, never before a space: spaces end this line, hanging */
+                *e = brk_vis;
+                *next = brk;
+                return 2;
+            }
+            /* none: a word wider than the line, cut where it overflows, keeping closing
+             * punctuation off the next line's start and opening punctuation off this one's end */
+            if (i - b >= 2 && ((a[i].brk & BRK_NOT_FIRST) || (a[i - 1].brk & BRK_NOT_LAST))) i--;
+            *e = *next = i;
+            return 2;
+        }
+        vis = i + 1;
+    }
+    *e = vis;
+    *next = i < L->n ? i + 1 : i;
+    return i < L->n;
+}
+
+typedef struct rich_colors { aui_color text, strong, hl_bg, hl_fg, code_bg, code_border, code_fg; } rich_colors;
+
+static void capsule(aui_ctx *ctx, float x0, float x1, float top, float lh, float h, float radius, aui_color fill,
+                    aui_color stroke) {
+    aui_rect r;
+    float s = ctx->scale;
+    r.x = x0 / s;
+    r.w = (x1 - x0) / s;
+    r.y = (top + (lh - h) * 0.5f) / s;
+    r.h = h / s;
+    aui_draw_rect(ctx, r, radius, fill, stroke, stroke ? 1.0f : 0.0f);
+}
+
+/* draws atoms [b, e) from x on the line whose top is top (physical): the highlight capsules,
+ * then the code capsules, then the text */
+static void draw_line(const layout *L, int b, int e, float x, float top, float lh, const rich_colors *rc) {
+    aui_ctx *ctx = L->ctx;
+    float base = baseline_of(ctx, aui_roundf(top), L->px, lh, L->flags), pen, from[2] = {0, 0};
+    int layer, i;
+    for (layer = 0; layer < 3; layer++) {
+        int prev = 0;
+        if (layer < 2 && !(L->flags & AUI_TEXT_RICH)) continue;
+        pen = x;
+        for (i = b; i <= e; i++) {
+            const aui_atom *a = &L->a[i];
+            int on = i < e ? a->span & SPAN_BOX : 0, gone = prev & ~on, come = on & ~prev;
+            if (gone & SPAN_CODE) { /* code sits inside a highlight: it closes first */
+                pen += L->pad_code;
+                if (layer == 1) capsule(ctx, from[1], pen, top, lh, L->px * 1.12f, 4, rc->code_bg, rc->code_border);
+            }
+            if (gone & SPAN_HL) {
+                pen += L->pad_hl;
+                if (layer == 0) capsule(ctx, from[0], pen, top, lh, L->px * 1.24f, 5, rc->hl_bg, 0);
+            }
+            if (i == e) break;
+            if (come & SPAN_HL) {
+                from[0] = pen;
+                pen += L->pad_hl;
+            }
+            if (come & SPAN_CODE) {
+                from[1] = pen;
+                pen += L->pad_code;
+            }
+            if (layer == 2 && !(a->brk & BRK_SPACE)) {
+                const aui_font *f;
+                int font;
+                uint32_t gid;
+                float px, off;
+                aui_color c = (a->span & SPAN_CODE) ? rc->code_fg : (a->span & SPAN_STRONG) ? rc->strong
+                              : (a->span & SPAN_HL) ? rc->hl_fg : rc->text;
+                atom_glyph(L, a, &f, &font, &gid, &px, &off);
+                if (f) {
+                    put_char(ctx, f, font, gid, a->vs == 2, px, pen + off, base, c);
+                    if ((a->span & (SPAN_STRONG | SPAN_CODE)) == SPAN_STRONG) /* optical bold: once more, 0.45 to the right */
+                        put_char(ctx, f, font, gid, a->vs == 2, px, pen + off + S(ctx, 0.45f), base, c);
+                }
+            }
+            pen += a->w;
+            prev = on;
+        }
+    }
+}
+
+/* the one layout of aui_text_measure and aui_text_wrap: measured first, then (draw) drawn */
+static aui_text_metrics text_layout(aui_ctx *ctx, float x, float y, float max_w, const char *s, float size, aui_color c,
+                                    int flags, const aui_rich_style *st, int draw) {
+    aui_text_metrics m = {0, 0, 0};
+    layout L;
+    rich_colors rc;
+    float lh = st && st->line_h > 0 ? st->line_h : aui_line_height(ctx, size, flags);
+    float gap = st && st->para_gap > 0 ? st->para_gap : 0, box = 0;
+    int i, pass;
+    if (!ctx || !s || !*s || !style_font(ctx, (flags & AUI_TEXT_MONO) ? AUI_FONT_MONO : AUI_FONT_UI)) return m;
+    L.ctx = ctx;
+    L.flags = flags;
+    L.px = S(ctx, size);
+    L.max_w = max_w > 0 ? S(ctx, max_w) : 0;
+    L.pad_hl = S(ctx, 3);
+    L.pad_code = S(ctx, 4);
+    L.n = text_atoms(ctx, s, (int)strlen(s), (flags & AUI_TEXT_RICH) != 0);
+    L.a = ctx->atoms;
+    for (i = 0; i < L.n; i++) {
+        const aui_font *f;
+        int font;
+        uint32_t gid;
+        float px, off;
+        ctx->atoms[i].w = atom_glyph(&L, &ctx->atoms[i], &f, &font, &gid, &px, &off);
+    }
+    rc.text = st && st->text ? st->text : c;
+    rc.strong = st && st->strong ? st->strong : rc.text;
+    rc.hl_bg = st && st->hl_bg ? st->hl_bg : AUI_ALPHA(ctx->theme.accent, ctx->theme.dark ? 51 : 36);
+    rc.hl_fg = st && st->hl_fg ? st->hl_fg : rc.text;
+    rc.code_bg = st && st->code_bg ? st->code_bg : ctx->theme.tag;
+    rc.code_border = st && st->code_border ? st->code_border : ctx->theme.line;
+    rc.code_fg = st && st->code_fg ? st->code_fg : rc.text;
+    for (pass = 0; pass <= draw; pass++) {
+        int b = 0, e, next, r, k = 0, nls = 0;
+        float widest = 0;
+        do {
+            float lw;
+            r = next_line(&L, b, &e, &next);
+            lw = line_width(&L, b, e);
+            if (pass) {
+                float px0 = S(ctx, x), top = S(ctx, y + (float)k * lh + (float)nls * gap), lhp = S(ctx, lh);
+                if ((flags & 3) == AUI_TEXT_CENTER) px0 += aui_roundf((box - lw) * 0.5f);
+                else if ((flags & 3) == AUI_TEXT_RIGHT) px0 += box - lw;
+                if (visible(ctx, px0 - lhp, top - lhp, lw + 2 * lhp, 3 * lhp)) draw_line(&L, b, e, px0, top, lhp, &rc);
+            }
+            if (lw > widest) widest = lw;
+            k++;
+            nls += r == 1;
+            b = next;
+        } while (r);
+        m.lines = k;
+        m.w = widest / ctx->scale;
+        m.h = (float)k * lh + (float)nls * gap;
+        box = L.max_w > 0 ? L.max_w : widest;
+    }
+    return m;
+}
+
+aui_text_metrics aui_text_measure(aui_ctx *ctx, const char *s, float size, float max_w, int flags, const aui_rich_style *style) {
+    return text_layout(ctx, 0, 0, max_w, s, size, 0, flags, style, 0);
+}
+
+float aui_text_wrap(aui_ctx *ctx, float x, float y, float max_w, const char *s, float size, aui_color c, int flags,
+                    const aui_rich_style *style) {
+    return text_layout(ctx, x, y, max_w, s, size, c, flags, style, 1).h;
 }
 
 /* ------------------------------------------------------------------ layout */

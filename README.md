@@ -16,6 +16,18 @@ tools (a process manager, an image viewer, a reader).
   family name), rasterized by analytic area coverage into a bounded atlas (1 to 4 MiB, LRU
   by bands). LXGW WenKai first; Segoe UI and Microsoft YaHei, DejaVu, SF and Menlo as
   fallbacks. Every read is bounds-checked; malformed fonts fail cleanly.
+- **Colour emoji as vectors.** COLR (version 0, and the version 0 records every version 1
+  font keeps) with CPAL: an emoji is drawn as its layers, ordinary outlines in palette
+  colours or in the text's, through the same atlas and `GLYPH` commands (or `PATH` when
+  large) — Segoe UI Emoji on Windows, Twemoji where installed. U+FE0F asks for colour,
+  U+FE0E for plain text; variation selectors and joiners take no room. The last place of
+  each font stack (five fonts) is kept for a colour font.
+- **Multi-line rich text.** `aui_text_wrap` and `aui_text_measure` share one layout: lines
+  break at `\n` and within a width between CJK characters, emoji and words (a Latin word
+  stays whole unless it alone is too wide), closing punctuation never starts a line and
+  opening punctuation never ends one. With `AUI_TEXT_RICH`, `**strong**` (an optical bold),
+  `==highlight==` (a capsule behind, whole on every line it crosses) and `` `code` ``
+  (monospace in a capsule), with `\*` `\=` `` \` `` `\\` escapes; an unclosed marker is text.
 - **Fast and frugal.** Scalar reference, SSE2, AVX2 chosen at run time (never a global
   `-mavx2`) and NEON, bit-identical. Dirty rectangles from tile hashes: an unchanged frame
   costs no raster and no copy, a static window no CPU.
@@ -78,7 +90,8 @@ runs under Bash 3.2 (macOS) to 5.x.
 - no arguments: the window, with four tabs — overview and table (live sparklines, a
   search field that filters 100,000 processes, the tree table, a context menu with a
   danger item and shortcut hints, dropped files), typography (sizes 11 to 32 px, tabular
-  digits, the fonts found and the atlas), the image viewport, and icons and cursors (the 61
+  digits, a wrapped rich text paragraph with its measured size, a line of colour emoji, the
+  fonts found and the atlas), the image viewport, and icons and cursors (the 61
   icons, each named in its tooltip; the 12 cursors on cards that put each one under the
   pointer); a theme switch and a switch that frames the redrawn regions in red; the top
   bar is the window's title bar, with the window's own minimize, maximize and close buttons;
@@ -121,7 +134,9 @@ Headless: `aui_begin`, your widgets, `aui_end`, then `aui_render` into any `aui_
 ## Limits
 
 - TrueType outlines only (CFF `.otf` fonts are skipped), no hinting, no kerning or OpenType
-  shaping; left-to-right text.
+  shaping (an emoji ZWJ sequence shows its parts side by side); left-to-right text. Colour
+  emoji from COLR outlines only: bitmap emoji (`sbix`, `CBDT`, such as Apple Color Emoji
+  and the bitmap Noto Color Emoji) and the paint graphs of COLR version 1 are not drawn.
 - Linux: local X11 sockets only (no TCP displays), no X input method (XIM), no `INCR`
   clipboard transfers; moving and resizing the frameless window need a window manager
   that speaks EWMH `_NET_WM_MOVERESIZE` (all the common ones do).

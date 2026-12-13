@@ -165,7 +165,9 @@ void aui_destroy(aui_ctx *ctx);
 /* ------------------------------------------------------------------ fonts */
 
 enum { AUI_FONT_UI = 0, AUI_FONT_MONO = 1 };
-#define AUI_FONT_STACK 4 /* fonts per style: the first one and up to three fallbacks */
+/* fonts per style: the first one and up to four fallbacks. aui_font_autodetect keeps the last
+ * one for a colour emoji font (COLR / CPAL), so that text fonts cannot crowd it out. */
+#define AUI_FONT_STACK 5
 
 typedef struct aui_font_info {
     char path[512];
@@ -290,7 +292,8 @@ enum {
     AUI_TEXT_LEFT = 0, AUI_TEXT_CENTER = 1, AUI_TEXT_RIGHT = 2,
     AUI_TEXT_MONO = 4,      /* monospace style: code, PID, paths, hashes, technical readouts */
     AUI_TEXT_TNUM = 8,      /* tabular digits: every digit takes the widest digit's advance */
-    AUI_TEXT_ELLIPSIS = 16  /* cut with ... when wider than the box */
+    AUI_TEXT_ELLIPSIS = 16, /* cut with ... when wider than the box */
+    AUI_TEXT_RICH = 32      /* aui_text_wrap: inline **strong**, ==highlight==, `code` spans */
 };
 
 void aui_push_clip(aui_ctx *ctx, aui_rect r);
@@ -323,6 +326,39 @@ float aui_text(aui_ctx *ctx, float x, float y, const char *s, int len, float siz
 float aui_text_width(aui_ctx *ctx, const char *s, int len, float size, int flags);
 float aui_line_height(aui_ctx *ctx, float size, int flags);
 void aui_text_box(aui_ctx *ctx, aui_rect r, const char *s, float size, aui_color c, int flags);
+
+/* Multi-line text. Lines break at '\n' ("\r\n") and, within max_w, between CJK characters and
+ * emoji and after spaces; Latin words (letters, digits, _ . ') stay whole unless one alone is
+ * wider than max_w. Closing punctuation never starts a line and opening punctuation never ends
+ * one. Spaces at a wrapped line's start are dropped, those after '\n' kept. With AUI_TEXT_RICH:
+ * **strong** (optical bold), ==highlight== (a capsule behind the text), `code` (monospace at
+ * 0.9 x size in a capsule); \* \= \` \\ give the character itself and an unclosed marker is
+ * plain text. Emoji in a colour font (COLR / CPAL) are drawn in their colours; variation
+ * selectors and joiners take no room. */
+typedef struct aui_text_metrics {
+    float w, h; /* widest line and total height, logical */
+    int lines;  /* lines laid out (0 for an empty string) */
+} aui_text_metrics;
+
+typedef struct aui_rich_style { /* a member left 0 takes the default */
+    aui_color text;             /* the text colour; default c */
+    aui_color strong;           /* default: text */
+    aui_color hl_bg;            /* default: the theme's accent, 14 % (light) or 20 % (dark) opaque */
+    aui_color hl_fg;            /* default: text */
+    aui_color code_bg;          /* default: the theme's tag */
+    aui_color code_border;      /* default: the theme's line */
+    aui_color code_fg;          /* default: text */
+    float line_h;               /* <= 0: aui_line_height(ctx, size, flags) */
+    float para_gap;             /* added after each '\n' (>= 0) */
+} aui_rich_style;
+
+/* The layout of aui_text_wrap, without drawing: the same lines, width and height. */
+aui_text_metrics aui_text_measure(aui_ctx *ctx, const char *s, float size, float max_w, int flags,
+                                  const aui_rich_style *style);
+/* Draws s from the top-left (x, y) within max_w (<= 0: breaks at '\n' only), each line aligned
+ * by AUI_TEXT_LEFT / CENTER / RIGHT. style may be NULL. Returns the height used, logical. */
+float aui_text_wrap(aui_ctx *ctx, float x, float y, float max_w, const char *s, float size, aui_color c, int flags,
+                    const aui_rich_style *style);
 
 /* ------------------------------------------------------------------ layout */
 

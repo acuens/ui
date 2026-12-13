@@ -142,6 +142,12 @@ typedef struct aui_font {
     int nglyphs, nhmetrics, upem;
     int ascender, descender, line_gap;      /* font units, descender negative */
     int digit_adv;                          /* widest advance of 0-9 */
+    /* colour glyphs (0 without valid COLR and CPAL tables): COLR version 0, or the version 0
+     * records every version 1 table starts with; palette 0 of CPAL */
+    uint32_t colr, colr_len, cpal, cpal_len;
+    uint32_t colr_bases, colr_layers;       /* record arrays, from the start of COLR */
+    uint32_t cpal_colors;                   /* palette 0's first colour, from the start of CPAL */
+    uint16_t colr_nbases, colr_nlayers, cpal_entries;
     aui_mapped map;                         /* file mapping, if any */
     aui_font_info info;
 } aui_font;
@@ -152,6 +158,18 @@ int aui_ttf_faces(const uint8_t *data, size_t size);
 int aui_ttf_family(const uint8_t *data, size_t size, int face, char *out, int cap);
 uint32_t aui_ttf_glyph(const aui_font *f, uint32_t cp); /* 0: missing */
 int aui_ttf_advance(const aui_font *f, uint32_t gid);   /* font units */
+
+#define AUI_COLR_LAYERS 128 /* layers drawn of one colour glyph (Segoe UI Emoji has up to 120) */
+typedef struct aui_colr_layer {
+    uint32_t gid;
+    aui_color color;
+    int use_fg; /* 1 when paletteIndex == 0xFFFF: the text's colour */
+} aui_colr_layer;
+/* Binary-searches COLR's base glyph records for gid. Writes up to max layers into out (NULL:
+ * none, only counts) and returns the layer count, at most max: 0 if gid has no COLR version 0
+ * entry, the font has no valid COLR / CPAL, or the entry is broken (a layer out of the table,
+ * a layer glyph >= the glyph count, a palette index out of the palette). */
+int aui_ttf_colr_layers(const aui_font *f, uint32_t gid, aui_colr_layer *out, int max);
 
 typedef struct aui_glyph_bitmap {
     int w, h;          /* 0 for blank glyphs */
@@ -223,8 +241,13 @@ typedef struct aui_fonts {
     aui_atlas_t atlas;
 } aui_fonts;
 
-/* style's font index and glyph for cp (fallback chain, cached); font -1: none at all */
+/* style's font index and glyph for cp (fallback chain, cached); font -1: none at all. A
+ * character shown as an emoji by default (U+1F300.., U+2705 ...) comes from a colour font
+ * first, when one has colour layers for it. */
 void aui_fonts_lookup(aui_fonts *fs, int style, uint32_t cp, int *font, uint32_t *gid);
+/* the same for cp followed by a variation selector, not cached: emoji 1 (U+FE0F), a font
+ * with colour layers for cp first; 0 (U+FE0E), the first font that has cp */
+void aui_fonts_find(aui_fonts *fs, int style, uint32_t cp, int emoji, int *font, uint32_t *gid);
 void aui_fonts_free(aui_fonts *fs);
 
 /* ------------------------------------------------------------------ platform interface */
@@ -263,6 +286,8 @@ struct aui_ctx {
     int nclip;
     aui_irect *bboxes;
     size_t bbox_cap;
+    struct aui_atom *atoms;              /* multi-line text: one per character */
+    size_t atom_cap;
 
     /* input, physical pixels */
     float mx, my, pmx, pmy;

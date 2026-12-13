@@ -116,9 +116,9 @@ static int file_exists(const wchar_t *p) {
 
 int aui_plat_font_candidates(int style, char (*paths)[AUI_PATH_MAX], int max) {
     static const wchar_t *ui[] = {L"LXGWWenKaiGBScreen.ttf", L"LXGWWenKaiScreen.ttf", L"LXGWWenKai-Regular.ttf",
-                                  L"segoeui.ttf", L"msyh.ttc", NULL};
+                                  L"segoeui.ttf", L"msyh.ttc", L"seguiemj.ttf", NULL};
     static const wchar_t *mono[] = {L"LXGWWenKaiMonoGBScreen.ttf", L"LXGWWenKaiMonoScreen.ttf",
-                                    L"LXGWWenKaiMono-Regular.ttf", L"consola.ttf", L"msyh.ttc", NULL};
+                                    L"LXGWWenKaiMono-Regular.ttf", L"consola.ttf", L"msyh.ttc", L"seguiemj.ttf", NULL};
     const wchar_t *const *names = style == AUI_FONT_MONO ? mono : ui;
     wchar_t dirs[3][MAX_PATH], full[MAX_PATH * 2];
     int nd = 0, n = 0, i, j;

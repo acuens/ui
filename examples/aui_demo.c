@@ -4,7 +4,8 @@
  *   aui_demo                    the window: overview and table / typography / image viewport /
  *                               icons and cursors,
  *                               drawn whole by the UI: border, title bar and its buttons too
- *   aui_demo --snapshot DIR     renders demo-light.png, demo-dark.png, demo-type.png,
+ *   aui_demo --snapshot DIR     renders demo-light.png, demo-dark.png, demo-type.png (with
+ *                               multi-line rich text and colour emoji),
  *                               demo-image.png, demo-menu.png (the table's context menu),
  *                               demo-tooltip.png (a title bar button's tooltip),
  *                               demo-icons.png and demo-icons-dark.png (the built-in icons
@@ -616,15 +617,58 @@ static const char *short_path(const char *p, char *buf, size_t n) {
     return p;
 }
 
+/* multi-line rich text (one layout for aui_text_measure and aui_text_wrap) and colour emoji */
+static const char RICH[] =
+    "**Acuens UI** 用纯 C99 自研多行排版：中英混排自动换行，English words such as `aui_text_wrap` or "
+    "AVX2-accelerated never break mid-word；==避头尾规则==让「，。？！」不落行首，「（《」不留行尾。"
+    "`等宽代码` 换用等宽字体并计入行宽，测量与绘制同源，逐像素一致。\n"
+    "第二段：显式换行加段距 para_gap，\\*转义\\* 与未闭合的 **标记照原样显示。";
+
+static void type_rich(aui_ctx *ctx, aui_rect r) {
+    const aui_theme *t = aui_theme_get(ctx);
+    aui_rich_style st;
+    aui_text_metrics m;
+    aui_rect c = aui_inset(r, 20, 16);
+    char buf[200];
+    float h;
+    card(ctx, r);
+    memset(&st, 0, sizeof st);
+    st.strong = t->ink;
+    st.para_gap = 6;
+    aui_text_box(ctx, aui_cut_top(&c, 22), "多行富文本：aui_text_wrap（中英混排自动换行 · 避头尾 · 加粗 / 高亮 / 代码胶囊）", 12, t->muted,
+                 AUI_TEXT_ELLIPSIS);
+    aui_cut_top(&c, 6);
+    m = aui_text_measure(ctx, RICH, 15, c.w, AUI_TEXT_RICH, &st);
+    h = aui_text_wrap(ctx, c.x, c.y, c.w, RICH, 15, t->ink2, AUI_TEXT_RICH, &st);
+    aui_cut_top(&c, h + 6);
+    snprintf(buf, sizeof buf, "aui_text_measure：%d 行 · 宽 %.1f · 高 %.1f（aui_text_wrap 画完返回 %.1f）", m.lines, (double)m.w,
+             (double)m.h, (double)h);
+    aui_text_box(ctx, aui_cut_top(&c, 20), buf, 11, t->muted, AUI_TEXT_TNUM | AUI_TEXT_ELLIPSIS);
+    aui_cut_top(&c, 10);
+    aui_draw_line(ctx, c.x, c.y, c.x + c.w, c.y, 1, t->line_soft);
+    aui_cut_top(&c, 12);
+    aui_text_box(ctx, aui_cut_top(&c, 22), "纯矢量彩色 Emoji：COLR / CPAL 分层轮廓，复用 glyf 与 A8 图集，零位图", 12, t->muted, AUI_TEXT_ELLIPSIS);
+    aui_text_box(ctx, aui_cut_top(&c, 40), "🚀 极速  🔥 零依赖  ⚡ AVX2  🔒 隐私  📦 单文件  ✅ 全绿", 22, t->ink, AUI_TEXT_ELLIPSIS);
+    /* U+2600 with U+FE0F (emoji) and U+FE0E (text); a ZWJ sequence: no tofu for the joiner */
+    aui_text_box(ctx, aui_cut_top(&c, 24),
+                 "\xE2\x98\x80\xEF\xB8\x8F FE0F 彩色 · \xE2\x98\x80\xEF\xB8\x8E FE0E 单色 · "
+                 "\xF0\x9F\x91\xA9\xE2\x80\x8D\xF0\x9F\x92\xBB ZWJ 序列不画方框 · ✨ 任意字号仍是矢量",
+                 14, t->ink2, AUI_TEXT_ELLIPSIS);
+}
+
 static void tab_type(aui_ctx *ctx, aui_rect r) {
     static const float sizes[] = {11, 13, 15, 18, 24, 32};
     static const float cols_w[] = {-3, -2};
     const aui_theme *t = aui_theme_get(ctx);
-    aui_rect cols[2], c, b;
+    aui_rect cols[2], c, b, rich;
     aui_stats st;
     char buf[200];
     int i;
     aui_flex(r, AUI_ROW, cols_w, 2, 12, cols);
+    rich = cols[0];
+    cols[0] = aui_cut_top(&rich, 376);
+    aui_cut_top(&rich, 12);
+    type_rich(ctx, rich);
     card(ctx, cols[0]);
     c = aui_inset(cols[0], 20, 16);
     aui_text_box(ctx, aui_cut_top(&c, 22), "字号阶梯：自研 TrueType 解析与解析面积覆盖率光栅（无 FreeType / DirectWrite）", 12, t->muted, AUI_TEXT_ELLIPSIS);
@@ -660,10 +704,10 @@ static void tab_type(aui_ctx *ctx, aui_rect r) {
     }
     aui_cut_top(&c, 14);
     aui_text_box(ctx, aui_cut_top(&c, 22), "已加载的字体文件（0 字节内嵌）", 12, t->muted, 0);
-    for (i = 0; i < 2 * 4; i++) {
-        const aui_font_info *fi = aui_font_get(ctx, i / 4, i % 4);
+    for (i = 0; i < 2 * AUI_FONT_STACK; i++) {
+        const aui_font_info *fi = aui_font_get(ctx, i / AUI_FONT_STACK, i % AUI_FONT_STACK);
         if (!fi) continue;
-        snprintf(buf, sizeof buf, "%s · %s · %d 字形", i / 4 ? "等宽" : "界面", fi->family, fi->glyphs);
+        snprintf(buf, sizeof buf, "%s · %s · %d 字形", i / AUI_FONT_STACK ? "等宽" : "界面", fi->family, fi->glyphs);
         aui_text_box(ctx, aui_cut_top(&c, 20), buf, 12, t->ink2, AUI_TEXT_ELLIPSIS | AUI_TEXT_TNUM);
         aui_text_box(ctx, aui_cut_top(&c, 20), short_path(fi->path, buf, sizeof buf), 11, t->muted, AUI_TEXT_MONO | AUI_TEXT_ELLIPSIS);
     }

@@ -13,7 +13,8 @@ installed, also parses the workflows).
     audit.py --png DIR                    the eight snapshots: valid PNG (CRC, zlib, filters decoded
                                           here), size, theme colours at known pixels, the 1-pixel
                                           window border, the title bar buttons, the context menu,
-                                          the tooltip, the icons and cursors page
+                                          the tooltip, the icons and cursors page, the rich
+                                          text card (highlight and code capsules, wrapped lines)
 """
 import argparse
 import os
@@ -500,7 +501,7 @@ def audit_png(d):
               "demo-menu.png": LIGHT, "demo-tooltip.png": LIGHT, "demo-icons.png": LIGHT, "demo-icons-dark.png": DARK}
     # the overview and the icons tab: a card at (24, 74)
     cards = ("demo-light.png", "demo-dark.png", "demo-menu.png", "demo-tooltip.png", "demo-icons.png", "demo-icons-dark.png")
-    sizes, summary = set(), []
+    sizes, summary, rich = set(), [], ""
     for name, th in themes.items():
         page = th["page"]
         w, h, ch, rows = png_decode(os.path.join(d, name))
@@ -544,6 +545,41 @@ def audit_png(d):
                     c = r[x:x + 3]
                     vivid += max(c) - min(c) > 150
             check(vivid > 5000, f"{name}: the test image's saturated colours ({vivid} samples)")
+        if name == "demo-type.png":
+            # the multi-line rich text card under the type ramp (left column, from y 454): the
+            # ==highlight== capsule (the accent, 36/255 over the card), the `code` capsules (the
+            # tag colour in an outline of the line colour) and the paragraph in three lines or
+            # more. Colour emoji depend on the fonts installed: counted, not required.
+            acc, alpha, tag, line = (0xA8, 0x4C, 0x12), 36, (0xEF, 0xEB, 0xE2), th["line"]
+            hl = tuple((acc[k] * alpha + th["canvas"][k] * (255 - alpha) + 127) // 255 for k in range(3))
+            xs = range(int(36 * s), int(740 * s))
+
+            def near(c, want):
+                return all(abs(c[k] - want[k]) <= 3 for k in range(3))
+
+            def longest(want, y0, y1):
+                best = 0
+                for y in range(int(y0 * s), int(y1 * s)):
+                    r, n = rows[y], 0
+                    for x in xs:
+                        n = n + 1 if near(r[x * ch:x * ch + 3], want) else 0
+                        best = max(best, n)
+                return best / s
+            hl_run, tag_run = longest(hl, 490, 660), longest(tag, 490, 660)
+            check(hl_run >= 24, f"{name}: the highlight capsule ({hl_run:.0f} units of {hl} in a row)")
+            outline = sum(1 for y in range(int(490 * s), int(660 * s)) for x in xs if tuple(rows[y][x * ch:x * ch + 3]) == line)
+            check(tag_run >= 16 and outline >= 30, f"{name}: the code capsules ({tag_run:.0f} units of tag, {outline} outline pixels)")
+            lines, inked = 0, False
+            for y in range(int(494 * s), int(600 * s)):
+                r = rows[y]
+                ink = any(max(r[x * ch:x * ch + 3]) < 120 for x in xs)
+                lines += ink and not inked
+                inked = ink
+            check(lines >= 3, f"{name}: the wrapped paragraph in {lines} lines")
+            emoji = sum(1 for y in range(int(640 * s), int(760 * s)) for x in xs if max(rows[y][x * ch:x * ch + 3]) -
+                        min(rows[y][x * ch:x * ch + 3]) > 80)
+            rich = (f"; demo-type.png's rich text in {lines} lines, its highlight {hl_run:.0f} and code {tag_run:.0f} units "
+                    f"wide, {emoji} colour emoji pixels")
         if name == "demo-menu.png":
             # the context menu: its hovered item, a run of the hover colour 160 units wide, and
             # the red "end process" item just above it, inside the card
@@ -618,7 +654,7 @@ def audit_png(d):
     check(len(sizes) == 1, f"one size for all snapshots: {sizes}")
     print(f"audit png: {', '.join(summary)}; valid PNG (CRC, zlib, filters), theme page and card colours exact, 1-pixel "
           f"window border, title bar buttons, the context menu's hovered and danger items, the tooltip's card, text and outline, "
-          f"the 61 icons and the 12 cursor previews in both themes, the animated cursors' clay comets")
+          f"the 61 icons and the 12 cursor previews in both themes, the animated cursors' clay comets{rich}")
 
 
 def main():

@@ -129,7 +129,9 @@ larger than 512 × 512 or than an atlas band are drawn as filled `PATH` commands
 Every read is checked against its table and the file: counts, offsets, lengths, point
 indices, flag repeats, coordinate deltas (int16 overflow), compound depth and the bitmap
 size. `test_core` feeds hundreds of truncated, bit-flipped and hostile variants of a
-synthetic font, of a collection and of the system's fonts, under ASan and UBSan on Linux.
+synthetic font, of a collection, of a synthetic colour font (COLR versions 0 and 1 with
+CPAL; every count, offset, layer glyph and palette index made hostile, the tables cut
+short) and of the system's fonts, under ASan and UBSan on Linux.
 
 The glyph atlas is A8, 1024 × 1024 (1 MiB), growing once to 2048 × 2048 (4 MiB). It is cut
 into bands of 128 rows with shelf packing inside. When it is full, the band least recently
@@ -138,11 +140,41 @@ used is cleared — never a band a glyph of the current frame came from, so the 
 glyph table has 8192 slots. Glyphs are cached per font, glyph, size (¼ px) and horizontal
 phase (¼ px).
 
-Text: two style stacks (`AUI_FONT_UI`, `AUI_FONT_MONO`) of up to four fonts each, the
-first font containing a code point wins (the other style's stack is the last resort).
-UTF-8 is decoded per RFC 3629 with maximal-subpart replacement by U+FFFD. Tabular digits
+Text: two style stacks (`AUI_FONT_UI`, `AUI_FONT_MONO`) of up to five fonts each, the
+first font containing a code point wins (the other style's stack is the last resort);
+`aui_font_autodetect` keeps the fifth place for a font with colour tables. UTF-8 is
+decoded per RFC 3629 with maximal-subpart replacement by U+FFFD. Tabular digits
 (`AUI_TEXT_TNUM`) give every digit the widest digit's advance, centred. No kerning, no
 OpenType shaping (GSUB / GPOS), no hinting: the glyphs are unhinted, anti-aliased outlines.
+
+Colour glyphs: COLR version 0 (and the version 0 header and records that every version 1
+table begins with, as in Segoe UI Emoji) with CPAL's palette 0. The base glyph records are
+binary-searched by glyph id; a glyph's layers, bottom to top, are ordinary `glyf` outlines,
+each emitted as its own `GLYPH` command (or `PATH` when large) in its palette colour, its
+alpha multiplied by the text's, or in the text's colour for palette index 0xFFFF. At most
+128 layers are drawn (Segoe UI Emoji uses up to 120). A record whose layers leave the
+table, name a glyph past the font or a colour past the palette gives no layers: the plain
+glyph is drawn. The five primitives do not change. A character shown as an emoji by
+default (Unicode's Emoji_Presentation) comes from a font with colour layers for it before
+any other; followed by U+FE0F any character does, followed by U+FE0E the first font with
+the character does and its plain glyph is drawn. Variation selectors, zero-width joiners
+and spaces, the word joiner, the byte order mark and tag characters have no glyph and no
+advance.
+
+Multi-line text (`aui_text_wrap`, `aui_text_measure`): one layout, which only the drawing
+pass follows with commands, so the measured lines, width and height are the drawn ones.
+The text becomes atoms (a character, its advance, its span and its break class); rich
+markers are taken out first (`**`, `==`, a backtick; a marker opens a span only if its
+closer follows, past escapes and, for `**` and `==`, past code spans; nothing is parsed
+inside code). Lines are filled greedily: a break is allowed after spaces, and between two
+characters unless both belong to a Latin word (letters, digits, `_ . '`), the second is
+closing punctuation or the first opening punctuation. When nothing fits, the line ends at
+the last allowed break; when there is none, the word is cut where it overflows, one
+character earlier if that would put closing punctuation first. Spaces hang at a line's end;
+a wrapped line drops its leading spaces, a line after `\n` keeps them. A highlight or code
+span adds its capsule's padding (3 and 4 units) on each side of every line it crosses. A
+line is drawn in three passes: highlight capsules, code capsules (the tag colour, a 1-unit
+outline), then the text; strong text is drawn twice, 0.45 units apart.
 
 ## 4. Dirty rectangles
 
@@ -266,4 +298,5 @@ table), the tile hashes 32 KiB. Font files are mapped: only the pages of the gly
 are resident. The ten static cursors take 10 × size² × 4 bytes in the system (40 KiB at 1×,
 90 KiB at 1.5×, 160 KiB at 2×); the 48 frames of an animated cursor, made only once it is
 shown, 192, 432 and 768 KiB. The SVG engine needs 32 KiB of stack for its 4096 points, the
-cursor shadow 18 KiB.
+cursor shadow 18 KiB, a colour glyph 1.5 KiB for its layers. Multi-line text keeps 12 bytes
+per byte of its longest string (the atoms, grown, kept by the context).

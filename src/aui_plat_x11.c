@@ -69,11 +69,13 @@ void aui_plat_unmap(aui_mapped *m) {
 
 static const char *const UI_FONTS[] = {
     "LXGWWenKaiGBScreen.ttf", "LXGWWenKaiScreen.ttf", "LXGWWenKai-Regular.ttf", "wqy-microhei.ttc", "wqy-zenhei.ttc",
-    "DroidSansFallbackFull.ttf", "DejaVuSans.ttf", "LiberationSans-Regular.ttf", "NotoSans-Regular.ttf", NULL};
+    "DroidSansFallbackFull.ttf", "DejaVuSans.ttf", "LiberationSans-Regular.ttf", "NotoSans-Regular.ttf",
+    "TwemojiMozilla.ttf", "NotoColorEmoji-Regular.ttf", NULL}; /* colour emoji (COLR) last; absent: skipped */
 static const char *const MONO_FONTS[] = {
     "LXGWWenKaiMonoGBScreen.ttf", "LXGWWenKaiMonoScreen.ttf", "LXGWWenKaiMono-Regular.ttf", "DejaVuSansMono.ttf",
-    "LiberationMono-Regular.ttf", "NotoSansMono-Regular.ttf", "wqy-microhei.ttc", "DroidSansFallbackFull.ttf", NULL};
-#define FONT_NAMES 10
+    "LiberationMono-Regular.ttf", "NotoSansMono-Regular.ttf", "wqy-microhei.ttc", "DroidSansFallbackFull.ttf",
+    "TwemojiMozilla.ttf", "NotoColorEmoji-Regular.ttf", NULL};
+#define FONT_NAMES 12
 
 typedef struct font_walk {
     const char *const *names;
